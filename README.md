@@ -1,9 +1,3 @@
----
-layout: default
-title: E-Learning LMS — Platform Pembelajaran Digital
-description: Sistem Manajemen Pembelajaran (LMS) terintegrasi yang mencakup Backoffice Web & REST API (Google Apps Script + Cloudflare Workers) serta Aplikasi Mobile Student (Flutter).
----
-
 # E-Learning LMS — Platform Pembelajaran Digital
 
 [![Repository](https://img.shields.io/badge/GitHub-aqshalzuhdi%2Felearning--afindo-18181B?logo=github)](https://github.com/aqshalzuhdi/elearning-afindo)
