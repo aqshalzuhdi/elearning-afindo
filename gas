@@ -1,0 +1,3639 @@
+#!/usr/bin/env node
+process.noDeprecation = true;
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+const vm = require("vm");
+const http = require("http");
+const https = require("https");
+const crypto = require("crypto");
+const readline = require("readline");
+const { execSync, spawnSync, spawn } = require("child_process");
+
+function isFile(filePath) {
+    try {
+        return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+    } catch (_) {
+        return false;
+    }
+}
+
+function isSameFile(a, b) {
+    try {
+        const realA = fs.realpathSync(a);
+        const realB = fs.realpathSync(b);
+        return process.platform === "win32"
+            ? realA.toLowerCase() === realB.toLowerCase()
+            : realA === realB;
+    } catch (_) {
+        return false;
+    }
+}
+
+function findProjectRoot(startDir) {
+    const start = path.resolve(startDir);
+
+    let dir = start;
+    while (true) {
+        if (isFile(path.join(dir, "gas")) || isFile(path.join(dir, ".clasp.json"))) {
+            return dir;
+        }
+        const parent = path.dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+    }
+
+    dir = start;
+    while (true) {
+        if (
+            isFile(path.join(dir, "src", "appsscript.json")) ||
+            isFile(path.join(dir, "local", "runtime", "GasLoader.js"))
+        ) {
+            return dir;
+        }
+        const parent = path.dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+    }
+
+    return null;
+}
+
+const DETECTED_ROOT = findProjectRoot(process.cwd());
+const ROOT_DIR = DETECTED_ROOT || path.resolve(process.cwd());
+const localGasBin = path.join(ROOT_DIR, "gas");
+
+if (!DETECTED_ROOT && !isSameFile(path.join(path.dirname(__filename), "gas"), __filename)) {
+    console.error("❌ Current directory is not an Asal-GAS project ('gas' or '.clasp.json' not found).");
+    process.exit(1);
+}
+
+if (isFile(localGasBin) && !isSameFile(localGasBin, __filename)) {
+    const delegated = spawnSync(process.execPath, [localGasBin, ...process.argv.slice(2)], {
+        cwd: ROOT_DIR,
+        stdio: "inherit"
+    });
+    process.exit(delegated.status ?? 0);
+}
+
+if (DETECTED_ROOT && process.cwd() !== ROOT_DIR) {
+    try {
+        process.chdir(ROOT_DIR);
+    } catch (_) { }
+}
+
+const { bootGasRuntime } = require("./local/runtime/GasLoader");
+const { DB_FILE } = require("./local/runtime/GasMocks");
+const { loadLocalEnv } = require("./local/runtime/EnvLoader");
+const { syncShellIntegration } = require("./local/runtime/SetupShell");
+
+try {
+    syncShellIntegration(true, ROOT_DIR);
+} catch (_) { }
+
+const [, , command, ...rawArgs] = process.argv;
+const VALUE_FLAGS = new Set([
+    "--id",
+    "--method",
+    "--remote",
+    "--branch",
+    "--repo",
+    "--class",
+    "--env-sync",
+    "--sheet"
+]);
+const flags = [];
+const positionalArgs = [];
+
+for (let i = 0; i < rawArgs.length; i++) {
+    const token = rawArgs[i];
+    if (token.startsWith("-")) {
+        flags.push(token);
+        if (VALUE_FLAGS.has(token) && rawArgs[i + 1] && !rawArgs[i + 1].startsWith("-")) {
+            i++;
+        }
+    } else {
+        positionalArgs.push(token);
+    }
+}
+
+const arg1 = positionalArgs[0];
+
+const SRC_DIR = path.join(ROOT_DIR, "src");
+const CLASP_FILE = path.join(ROOT_DIR, ".clasp.json");
+const CREDS_FILE = path.join(ROOT_DIR, "creds.json");
+
+const DEFAULT_FILE_PUSH_ORDER = [
+    "src/core/Workspace.js",
+    "src/config/Config.js",
+    "src/core/Database.js",
+    "src/core/Helpers.js",
+    "src/core/Validator.js",
+    "src/core/Response.js",
+    "src/core/View.js",
+    "src/core/CompiledViews.js",
+    "src/core/Hash.js",
+    "src/core/Csrf.js",
+    "src/core/SheetStore.js",
+    "src/core/Router.js",
+    "src/core/Migration.js",
+    "src/core/Seeder.js",
+    "src/core/Model.js",
+    "src/core/Controller.js",
+    "src/middleware/Authenticate.js",
+];
+
+const LEGACY_CORE_FILES = new Set([
+    "src/config/config.js",
+    "src/core/database.js",
+    "src/core/foglobal.js",
+    "src/core/Core_View.js",
+    "src/core/Core_Views_Compiled.js",
+    "src/core/hash.js",
+    "src/core/crud.js",
+    "src/core/Core_Router.js",
+    "src/core/Database_Migration.js",
+    "src/core/Database_Seeder.js",
+    "src/core/Model_Base.js",
+    "src/core/Controller_Base.js",
+    "src/middleware/middleware.js",
+    "src/core/env_sync.js"
+]);
+
+function quoteWindowsCmdArg(arg) {
+    const str = String(arg);
+    if (str === "") return '""';
+    if (!/[\s"&|<>^()%!]/.test(str)) return str;
+    return `"${str.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+function spawnBinSync(binName, args = [], options = {}) {
+    const isWin = process.platform === "win32";
+    if (isWin) {
+        const cmdBin = binName.endsWith(".cmd") ? binName : `${binName}.cmd`;
+        const fullCmd = [cmdBin, ...args.map(quoteWindowsCmdArg)].join(" ");
+        return spawnSync(fullCmd, {
+            cwd: ROOT_DIR,
+            shell: true,
+            ...options
+        });
+    }
+    return spawnSync(binName, args, {
+        cwd: ROOT_DIR,
+        shell: false,
+        ...options
+    });
+}
+
+function openExternalUrl(targetUrl) {
+    const isWin = process.platform === "win32";
+    const isMac = process.platform === "darwin";
+    try {
+        if (isWin) {
+            spawnSync(`start "" ${quoteWindowsCmdArg(targetUrl)}`, {
+                stdio: "ignore",
+                shell: true
+            });
+        } else {
+            spawnSync(isMac ? "open" : "xdg-open", [targetUrl], {
+                stdio: "ignore",
+                shell: false
+            });
+        }
+    } catch (_) { }
+}
+
+function toPascalCase(str) {
+    return String(str || "")
+        .replace(/[^a-zA-Z0-9]+/g, " ")
+        .trim()
+        .split(/\s+/)
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join("");
+}
+
+function toSnakeCase(str) {
+    return String(str || "")
+        .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+        .replace(/[^a-zA-Z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .toLowerCase();
+}
+
+function pluralizeSnake(singular) {
+    if (/[^aeiou]y$/.test(singular)) return singular.replace(/y$/, "ies");
+    if (/(s|x|z|ch|sh)$/.test(singular)) return singular + "es";
+    return singular + "s";
+}
+
+function timestamp() {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}_${pad(d.getMonth() + 1)}_${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+function hasFlag(...names) {
+    return names.some((name) => {
+        if (flags.includes(name)) return true;
+        if (/^-[a-zA-Z]$/.test(name)) {
+            const shortChar = name.slice(1);
+            return flags.some((f) => /^-[a-zA-Z]{2,}$/.test(f) && f.includes(shortChar));
+        }
+        return false;
+    });
+}
+
+function getFlagValue(flagName) {
+    const idx = rawArgs.indexOf(flagName);
+    if (idx !== -1 && rawArgs[idx + 1] && !rawArgs[idx + 1].startsWith("-")) {
+        return rawArgs[idx + 1];
+    }
+    const prefix = `${flagName}=`;
+    const inline = rawArgs.find((a) => a.startsWith(prefix));
+    return inline ? inline.slice(prefix.length) : null;
+}
+
+function resolveControllerMode(defaultMode = "--plain") {
+    if (hasFlag("--resource", "-r")) {
+        return "--resource";
+    }
+    if (hasFlag("--api")) {
+        return "--api";
+    }
+    if (hasFlag("--plain", "--web")) {
+        return "--plain";
+    }
+    return defaultMode;
+}
+
+function printHelp() {
+    console.log(`
+Asal-GAS CLI:
+  gas init [Title] [--id <ScriptId>] [-f]                         # Create a new GAS project (or link ID) & setup .clasp.json
+  gas login                                                       # Authenticate Google account via clasp
+  gas creds [-f|--force]                                          # Setup creds.json & authenticate clasp for remote execution
+  gas key:generate [-f|--force]                                   # Generate APP_KEY in .env/.clasp.json & sync to Script Properties
+  gas push [-f|--force] [--seed] [--setup] [--env-sync <mode>] [--sheet <mode>] [--fresh] [-y|--yes]
+                                                                  # Compile views, push & safely sync Script Properties
+  gas pull                                                        # Pull remote source code from GAS into src/
+  gas status                                                      # Check local vs remote file status
+  gas open                                                        # Open project in Google Apps Script Web Editor
+  gas deploy [Description] [--migrate] [--seed] [--setup] [--env-sync <ask|keep|merge|overwrite>] [--sheet <ask|keep|env|generate>] [--fresh] [-y|--yes]
+                                                                  # Compile views, safely sync Script Properties & deploy Web App
+  gas framework:update [--dry-run] [--commit] [--remote <name>] [--branch <branch|tag>] [--repo <url>]
+                                                                  # Merge framework updates, auto-install deps & record Git merge
+
+  gas make:module <Entity> [--api|-r|--resource]                  # Generate Model + Migration + Seeder + Controller
+  gas make:model <Name> [-m] [-c] [-s] [-r] [-a] [--api]          # Create Model in src/app/Models/ (+ optional scaffolding)
+  gas make:migration <Name>                                       # Create migration in src/database/migrations/
+  gas make:controller <Name> [--api|-r|--resource]                # Create empty, API (5 methods), or Resource (7 methods) controller
+  gas make:seeder <Name>                                          # Create seeder in src/database/seeders/
+  gas make:view <Name>                                            # Create Blade-lite .gas.js view in src/resources/views/
+  gas view:compile                                                # Compile src/resources/views/**/*.gas.js for GAS push
+
+  gas migrate [--seed] [--no-count]                               # Run pending migrations locally
+  gas migrate:fresh [--seed] [--no-count]                         # Reset local db.json & re-run all migrations
+  gas migrate:rollback                                            # Roll back the last migration batch
+  gas migrate:status                                              # Display migration status
+  gas migrate:remote [--seed] [--no-count]                        # Run pending migrations (+ optional seeder) on remote GAS
+  gas migrate:remote:rollback                                     # Roll back the last migration batch on remote GAS
+  gas migrate:remote:refresh [--seed] [--no-count]                # Roll back and re-run remote migrations (+ optional seeder)
+
+  gas db:seed [Seeder] [--remote] [--no-count]                    # Run DatabaseSeeder (or specific seeder) locally or on remote GAS
+  gas db:seed:remote [Seeder] [--no-count]                        # Run DatabaseSeeder (or specific seeder) directly on remote GAS
+  gas db:reindex                                                  # Rebuild local schema metadata and row indexes
+
+  gas route:list [Filter] [--method <HTTP>]                       # List registered Web & API routes and middlewares
+  gas --h | -h | --help                                           # Display this help message
+`);
+}
+
+function runClaspArgs(args, options = {}) {
+    const res = spawnBinSync("npx", ["clasp", ...args], {
+        stdio: "inherit",
+        ...options
+    });
+    if (res.status !== 0) {
+        process.exit(res.status || 1);
+    }
+    return res;
+}
+
+function ensureClaspConfigured() {
+    if (!fs.existsSync(CLASP_FILE)) {
+        console.error('❌ .clasp.json not found. Run "gas init" or "gas init --id <SCRIPT_ID>" first.');
+        process.exit(1);
+    }
+}
+
+function readClaspConfig() {
+    ensureClaspConfigured();
+    return JSON.parse(fs.readFileSync(CLASP_FILE, "utf8"));
+}
+
+function writeClaspConfig(cfg) {
+    fs.writeFileSync(CLASP_FILE, JSON.stringify(cfg, null, 4) + "\n", "utf8");
+}
+
+function initGasProject(titleInput) {
+    const isForce = flags.includes("-f") || flags.includes("--force");
+    const existingScriptId = getFlagValue("--id");
+
+    if (fs.existsSync(CLASP_FILE) && !isForce) {
+        console.error("⚠️  .clasp.json already exists. Use --force to overwrite the existing GAS configuration.");
+        process.exit(1);
+    }
+
+    if (existingScriptId) {
+        const claspConfig = {
+            scriptId: existingScriptId.trim(),
+            rootDir: "./src",
+            scriptExtensions: [".js", ".gs"],
+            htmlExtensions: [".html"],
+            jsonExtensions: [".json"],
+            filePushOrder: DEFAULT_FILE_PUSH_ORDER,
+            skipSubdirectories: false
+        };
+        writeClaspConfig(claspConfig);
+        console.log(`✅ Linked .clasp.json to Script ID: ${claspConfig.scriptId}`);
+        return;
+    }
+
+    const projectTitle = (titleInput || "Asal-GAS Backend").trim();
+    const manifestPath = path.join(SRC_DIR, "appsscript.json");
+    const manifestBackup = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, "utf8") : null;
+
+    console.log(`🚀 Creating Google Apps Script project "${projectTitle}"...`);
+    runClaspArgs(["create", "--type", "standalone", "--title", projectTitle, "--rootDir", "./src"]);
+
+    const nestedClaspFile = path.join(SRC_DIR, ".clasp.json");
+    if (!fs.existsSync(CLASP_FILE) && fs.existsSync(nestedClaspFile)) {
+        fs.renameSync(nestedClaspFile, CLASP_FILE);
+    }
+
+    if (fs.existsSync(CLASP_FILE)) {
+        const currentCfg = JSON.parse(fs.readFileSync(CLASP_FILE, "utf8"));
+        currentCfg.rootDir = "./src";
+        currentCfg.scriptExtensions = [".js", ".gs"];
+        currentCfg.htmlExtensions = [".html"];
+        currentCfg.jsonExtensions = [".json"];
+        currentCfg.filePushOrder = DEFAULT_FILE_PUSH_ORDER;
+        currentCfg.skipSubdirectories = false;
+        writeClaspConfig(currentCfg);
+    }
+
+    if (manifestBackup !== null) {
+        fs.writeFileSync(manifestPath, manifestBackup, "utf8");
+    }
+
+    console.log("✅ GAS project ready! Run 'gas push' or 'gas deploy' to upload source code.");
+}
+
+function openGasEditor() {
+    const cfg = readClaspConfig();
+    const scriptId = (cfg.scriptId || "").trim();
+
+    if (!scriptId || scriptId === "PASTE_YOUR_GAS_SCRIPT_ID_HERE") {
+        console.error('❌ scriptId in .clasp.json is missing. Run "gas init" first.');
+        process.exit(1);
+    }
+
+    const editorUrl = `https://script.google.com/d/${scriptId}/edit`;
+    console.log(`🔗 Opening GAS Editor: ${editorUrl}`);
+    openExternalUrl(editorUrl);
+}
+
+function resolveWebAppDeployment(cfg) {
+    if (cfg.deploymentId && cfg.webAppUrl) {
+        return { deploymentId: cfg.deploymentId, webAppUrl: cfg.webAppUrl };
+    }
+
+    try {
+        console.log("🔍 Checking Web App deployments...");
+        const probe = spawnBinSync("npx", ["--quiet", "clasp", "deployments"], {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"]
+        });
+        if (probe.status !== 0) return null;
+
+        const output = String(probe.stdout || "");
+        const matches = [...output.matchAll(/-\s+(AKfycb[a-zA-Z0-9_-]+)\s+@(\d+)/g)];
+        if (matches.length > 0) {
+            matches.sort((a, b) => Number(b[2]) - Number(a[2]));
+            const deploymentId = matches[0][1];
+            const webAppUrl = `https://script.google.com/macros/s/${deploymentId}/exec`;
+            cfg.deploymentId = deploymentId;
+            cfg.webAppUrl = webAppUrl;
+            writeClaspConfig(cfg);
+            return { deploymentId, webAppUrl };
+        }
+    } catch (_) { }
+
+    return null;
+}
+
+function syncApiExecutableDeployment(cfg) {
+    let apiDeploymentId = cfg.apiDeploymentId || "";
+
+    if (!apiDeploymentId) {
+        try {
+            console.log("🔍 Checking API Executable deployment...");
+            const probe = spawnBinSync("npx", ["--quiet", "clasp", "deployments"], {
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "pipe"]
+            });
+            const output = probe.status === 0 ? String(probe.stdout || "") : "";
+            const candidates = [];
+
+            for (const line of output.split(/\r?\n/)) {
+                if (line.toLowerCase().includes("web app meta-version")) continue;
+                const match = line.match(/-\s+(AKfycb[a-zA-Z0-9_-]+)\s+@(\d+)/);
+                if (!match) continue;
+
+                const depId = match[1];
+                const version = Number(match[2]);
+                if (cfg.deploymentId && depId === cfg.deploymentId) continue;
+
+                candidates.push({
+                    depId,
+                    version,
+                    isApiLabel: line.toLowerCase().includes("api executable")
+                });
+            }
+
+            if (candidates.length > 0) {
+                candidates.sort((a, b) => {
+                    if (a.isApiLabel !== b.isApiLabel) return a.isApiLabel ? -1 : 1;
+                    return b.version - a.version;
+                });
+                apiDeploymentId = candidates[0].depId;
+                cfg.apiDeploymentId = apiDeploymentId;
+                writeClaspConfig(cfg);
+            }
+        } catch (_) { }
+    }
+
+    if (!apiDeploymentId) {
+        console.log("⚠️  No API Executable deployment found. Create one in GAS Editor -> Deploy -> New deployment -> API Executable.");
+        return;
+    }
+
+    const res = spawnBinSync(
+        "npx",
+        ["--quiet", "clasp", "deploy", "-i", apiDeploymentId, "-d", "API Executable"],
+        {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"]
+        }
+    );
+
+    const out = String(res.stdout || "").trim();
+    const err = String(res.stderr || "").trim();
+
+    if (res.status === 0) {
+        const verMatch = out.match(/@(\d+)/);
+        const verLabel = verMatch ? ` @${verMatch[1]}` : "";
+        console.log(`🔄 Updated API Executable deployment (${apiDeploymentId}${verLabel}).`);
+    } else {
+        delete cfg.apiDeploymentId;
+        writeClaspConfig(cfg);
+        console.error(`⚠️  Failed to update API Executable deployment (${apiDeploymentId}): ${err || out}`);
+    }
+}
+
+function askQuestion(promptText) {
+    const rl = readline.createInterface({
+        input: process.stdin,
+        output: process.stdout
+    });
+    return new Promise((resolve) => {
+        rl.question(promptText, (answer) => {
+            rl.close();
+            resolve(String(answer || "").trim());
+        });
+    });
+}
+
+function readCredsFile() {
+    if (!fs.existsSync(CREDS_FILE)) return null;
+    try {
+        return JSON.parse(fs.readFileSync(CREDS_FILE, "utf8"));
+    } catch (_) {
+        return null;
+    }
+}
+
+function writeCredsFile(projectId, clientId, clientSecret) {
+    const payload = {
+        installed: {
+            client_id: clientId || "YOUR_CLIENT_ID.apps.googleusercontent.com",
+            project_id: projectId || "your-gcp-project-id",
+            auth_uri: "https://accounts.google.com/o/oauth2/auth",
+            token_uri: "https://oauth2.googleapis.com/token",
+            auth_provider_x509_cert_url: "https://www.googleapis.com/oauth2/v1/certs",
+            client_secret: clientSecret || "YOUR_CLIENT_SECRET",
+            redirect_uris: ["http://localhost"]
+        }
+    };
+    fs.writeFileSync(CREDS_FILE, JSON.stringify(payload, null, 2) + "\n", "utf8");
+}
+
+function getClaspRcTargets() {
+    return [
+        path.join(ROOT_DIR, ".clasprc.json"),
+        path.join(os.homedir(), ".clasprc.json")
+    ];
+}
+
+function findClaspRcFile() {
+    for (const filePath of getClaspRcTargets()) {
+        if (fs.existsSync(filePath)) return filePath;
+    }
+    return null;
+}
+
+function clearClaspSessions() {
+    for (const filePath of getClaspRcTargets()) {
+        try {
+            if (fs.existsSync(filePath)) {
+                fs.rmSync(filePath, { force: true });
+            }
+        } catch (_) { }
+    }
+}
+
+function hasRequiredScopes(scopeStr) {
+    const s = String(scopeStr || "");
+    return (
+        s.includes("https://www.googleapis.com/auth/spreadsheets") &&
+        s.includes("https://www.googleapis.com/auth/drive")
+    );
+}
+
+function isClaspCredsLoggedIn(clientId) {
+    if (!clientId) return false;
+
+    for (const filePath of getClaspRcTargets()) {
+        try {
+            if (!fs.existsSync(filePath)) continue;
+            const raw = fs.readFileSync(filePath, "utf8");
+            if (!raw.includes(clientId)) continue;
+
+            const rc = JSON.parse(raw);
+            if (rc.tokens && typeof rc.tokens === "object") {
+                for (const key of Object.keys(rc.tokens)) {
+                    const entry = rc.tokens[key] || {};
+                    const scope = entry.scope || entry.token?.scope || "";
+                    const token = entry.access_token || entry.token?.access_token;
+                    if (token && hasRequiredScopes(scope)) {
+                        return true;
+                    }
+                }
+            }
+
+            const rootScope = rc.scope || rc.token?.scope || "";
+            const rootToken = rc.access_token || rc.token?.access_token;
+            if (rootToken && hasRequiredScopes(rootScope)) {
+                return true;
+            }
+        } catch (_) { }
+    }
+
+    return false;
+}
+
+async function authorizeScopesFallback(creds, rcPath) {
+    const installed = creds.installed || {};
+    const manifestPath = path.join(SRC_DIR, "appsscript.json");
+    let manifestScopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/script.external_request"
+    ];
+
+    try {
+        if (fs.existsSync(manifestPath)) {
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+            if (Array.isArray(manifest.oauthScopes) && manifest.oauthScopes.length > 0) {
+                manifestScopes = manifest.oauthScopes;
+            }
+        }
+    } catch (_) { }
+
+    const allScopes = Array.from(new Set([
+        ...manifestScopes,
+        "https://www.googleapis.com/auth/script.projects",
+        "https://www.googleapis.com/auth/script.deployments",
+        "https://www.googleapis.com/auth/userinfo.email"
+    ]));
+
+    return new Promise((resolve) => {
+        const server = http.createServer((req, res) => {
+            const port = server.address().port;
+            const redirectUri = `http://localhost:${port}`;
+            const reqUrl = new URL(req.url, redirectUri);
+            const code = reqUrl.searchParams.get("code");
+            const error = reqUrl.searchParams.get("error");
+
+            res.setHeader("Connection", "close");
+            if (error || !code) {
+                res.writeHead(400, { "Content-Type": "text/plain" });
+                res.end("Authorization failed. You can close this tab.");
+                server.close();
+                resolve(false);
+                return;
+            }
+
+            res.writeHead(200, { "Content-Type": "text/plain" });
+            res.end("Authorization successful! You can close this tab and return to the terminal.");
+            server.close();
+
+            const postData = new URLSearchParams({
+                code,
+                client_id: installed.client_id,
+                client_secret: installed.client_secret,
+                redirect_uri: redirectUri,
+                grant_type: "authorization_code"
+            }).toString();
+
+            const tokenReq = https.request("https://oauth2.googleapis.com/token", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Content-Length": Buffer.byteLength(postData)
+                }
+            }, (tokenRes) => {
+                let body = "";
+                tokenRes.on("data", (chunk) => { body += chunk; });
+                tokenRes.on("end", () => {
+                    try {
+                        const tokenJson = JSON.parse(body);
+                        if (!tokenJson.access_token) {
+                            resolve(false);
+                            return;
+                        }
+
+                        const newToken = {
+                            access_token: tokenJson.access_token,
+                            refresh_token: tokenJson.refresh_token,
+                            scope: tokenJson.scope || allScopes.join(" "),
+                            token_type: tokenJson.token_type || "Bearer",
+                            expiry_date: Date.now() + ((tokenJson.expires_in || 3599) * 1000)
+                        };
+
+                        const rcData = fs.existsSync(rcPath)
+                            ? JSON.parse(fs.readFileSync(rcPath, "utf8"))
+                            : {};
+
+                        if (rcData.tokens && typeof rcData.tokens === "object") {
+                            const keys = Object.keys(rcData.tokens);
+                            const targetKeys = keys.length > 0 ? keys : ["default"];
+                            for (const key of targetKeys) {
+                                const prev = rcData.tokens[key] || {};
+                                rcData.tokens[key] = {
+                                    ...prev,
+                                    type: prev.type || "authorized_user",
+                                    client_id: installed.client_id,
+                                    client_secret: installed.client_secret,
+                                    clientId: installed.client_id,
+                                    clientSecret: installed.client_secret,
+                                    access_token: newToken.access_token,
+                                    refresh_token: newToken.refresh_token || prev.refresh_token,
+                                    scope: newToken.scope,
+                                    token_type: newToken.token_type,
+                                    expiry_date: newToken.expiry_date
+                                };
+                                if (prev.token) {
+                                    rcData.tokens[key].token = newToken;
+                                }
+                            }
+                        } else {
+                            rcData.token = newToken;
+                            rcData.access_token = newToken.access_token;
+                            rcData.refresh_token = newToken.refresh_token;
+                            rcData.scope = newToken.scope;
+                            rcData.oauth2ClientSettings = {
+                                clientId: installed.client_id,
+                                clientSecret: installed.client_secret,
+                                redirectUri: "http://localhost"
+                            };
+                            rcData.isLocalCreds = true;
+                        }
+
+                        fs.writeFileSync(rcPath, JSON.stringify(rcData, null, 2) + "\n", "utf8");
+                        resolve(true);
+                    } catch (_) {
+                        resolve(false);
+                    }
+                });
+            });
+
+            tokenReq.on("error", () => resolve(false));
+            tokenReq.write(postData);
+            tokenReq.end();
+        });
+
+        server.listen(0, "127.0.0.1", () => {
+            const port = server.address().port;
+            const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+            authUrl.searchParams.set("client_id", installed.client_id);
+            authUrl.searchParams.set("redirect_uri", `http://localhost:${port}`);
+            authUrl.searchParams.set("response_type", "code");
+            authUrl.searchParams.set("scope", allScopes.join(" "));
+            authUrl.searchParams.set("access_type", "offline");
+            authUrl.searchParams.set("prompt", "consent");
+
+            console.log(`🌐 Opening browser to grant Sheets & Drive scopes:\n${authUrl.toString()}`);
+            openExternalUrl(authUrl.toString());
+        });
+    });
+}
+
+function ensureManifestScopes() {
+    const manifestPath = path.join(SRC_DIR, "appsscript.json");
+    if (!fs.existsSync(manifestPath)) return false;
+
+    try {
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+        const requiredScopes = [
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive",
+            "https://www.googleapis.com/auth/script.external_request"
+        ];
+
+        const currentScopes = Array.isArray(manifest.oauthScopes) ? manifest.oauthScopes : [];
+        const mergedScopes = Array.from(new Set([...currentScopes, ...requiredScopes]));
+        const hasExecutionApi = manifest.executionApi && manifest.executionApi.access === "MYSELF";
+
+        if (mergedScopes.length !== currentScopes.length || !hasExecutionApi) {
+            manifest.executionApi = { access: "MYSELF" };
+            manifest.oauthScopes = mergedScopes;
+            fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+            return true;
+        }
+    } catch (_) { }
+
+    return false;
+}
+
+function printCredsManualGuide(projectId) {
+    const pid = projectId || "<PROJECT_ID>";
+    console.log("\n========================================================");
+    console.log("🔑 GOOGLE CLOUD & OAUTH CREDENTIALS SETUP GUIDE");
+    console.log("========================================================");
+    console.log("1. Link GAS Project to Standard GCP Project (one-time):");
+    console.log("   Run 'gas open' -> Project Settings -> GCP Project -> Change project");
+    console.log("2. Enable Required APIs:");
+    console.log(`   https://console.cloud.google.com/apis/library?project=${pid}`);
+    console.log("   Enable: Apps Script API, Google Sheets API, Google Drive API, Google Docs API");
+    console.log("3. Configure OAuth Consent Screen & Test User:");
+    console.log(`   https://console.cloud.google.com/apis/credentials/consent?project=${pid}`);
+    console.log("   Select 'External' -> fill required fields -> add your Google email under 'Test users'");
+    console.log("4. Create OAuth Client ID & Secret:");
+    console.log(`   https://console.cloud.google.com/apis/credentials?project=${pid}`);
+    console.log("   Click '+ CREATE CREDENTIALS' -> 'OAuth client ID' -> Application type: 'Desktop app'");
+    console.log("   Copy 'Client ID' (*.apps.googleusercontent.com) & 'Client Secret' from the popup");
+    console.log("   (Or click 'DOWNLOAD JSON' and save it directly as ./creds.json in project root)");
+    console.log("5. Publish API Executable Deployment in GAS Editor (one-time):");
+    console.log("   Run 'gas open' -> Deploy -> New deployment -> Type: 'API Executable' (Only myself)");
+    console.log("========================================================\n");
+}
+
+async function ensureProjectId(cfg) {
+    const existingCreds = readCredsFile();
+    const credsProjectId = existingCreds?.installed?.project_id;
+
+    if (!cfg.projectId && credsProjectId && credsProjectId !== "your-gcp-project-id") {
+        cfg.projectId = credsProjectId;
+        writeClaspConfig(cfg);
+        return cfg.projectId;
+    }
+
+    if (!cfg.projectId || cfg.projectId === "your-gcp-project-id") {
+        console.log("⚠️  GCP 'projectId' is not configured in .clasp.json.");
+        const inputId = await askQuestion("Enter your Google Cloud Project ID (e.g. my-gas-project-12345): ");
+        if (!inputId) {
+            console.error("❌ GCP Project ID is required for remote execution.");
+            process.exit(1);
+        }
+        cfg.projectId = inputId;
+        writeClaspConfig(cfg);
+        console.log(`✅ Saved projectId '${inputId}' to .clasp.json.`);
+    }
+
+    return cfg.projectId;
+}
+
+function runClaspLoginWithCreds() {
+    return new Promise((resolve) => {
+        const child = spawn("npx clasp login --creds creds.json", {
+            cwd: ROOT_DIR,
+            shell: true,
+            stdio: ["inherit", "pipe", "pipe"]
+        });
+
+        let output = "";
+        let completed = false;
+
+        const finishLogin = () => {
+            if (completed) return;
+            completed = true;
+            clearInterval(pollTimer);
+            setTimeout(() => {
+                try {
+                    if (process.platform === "win32" && child.pid) {
+                        spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+                    } else {
+                        child.kill("SIGKILL");
+                    }
+                } catch (_) { }
+                resolve(true);
+            }, 600);
+        };
+
+        child.stdout.on("data", (chunk) => {
+            output += chunk.toString();
+            process.stdout.write(chunk);
+            if (output.includes("You are logged in as")) {
+                finishLogin();
+            }
+        });
+
+        child.stderr.on("data", (chunk) => {
+            output += chunk.toString();
+            process.stderr.write(chunk);
+            if (output.includes("You are logged in as")) {
+                finishLogin();
+            }
+        });
+
+        const pollTimer = setInterval(() => {
+            const localRc = path.join(ROOT_DIR, ".clasprc.json");
+            if (fs.existsSync(localRc)) {
+                try {
+                    const raw = fs.readFileSync(localRc, "utf8");
+                    if (raw.includes("access_token") && raw.includes("refresh_token")) {
+                        finishLogin();
+                    }
+                } catch (_) { }
+            }
+        }, 500);
+
+        child.on("close", (code) => {
+            clearInterval(pollTimer);
+            if (completed) return;
+            if (code === 0) {
+                resolve(true);
+            } else {
+                process.exit(code || 1);
+            }
+        });
+    });
+}
+
+async function setupRemoteCredentials(cfg, forceReauth = false) {
+    const projectId = await ensureProjectId(cfg);
+    let creds = readCredsFile();
+
+    if (!creds) {
+        console.log("⚠️  creds.json not found in project root.");
+        printCredsManualGuide(projectId);
+
+        console.log("Paste your OAuth Desktop credentials below (from Step 4),");
+        console.log("or press Enter to generate an empty ./creds.json template first.\n");
+
+        const clientId = await askQuestion("Enter OAuth Client ID (*.apps.googleusercontent.com): ");
+        if (clientId) {
+            const clientSecret = await askQuestion("Enter OAuth Client Secret: ");
+            writeCredsFile(projectId, clientId, clientSecret);
+            console.log("✅ Generated ./creds.json.");
+            creds = readCredsFile();
+        } else {
+            writeCredsFile(projectId, "", "");
+            console.log("📄 Generated template at ./creds.json.");
+            console.log("👉 Fill in 'client_id' and 'client_secret' (or overwrite with downloaded JSON), then run 'gas creds'.");
+            return false;
+        }
+    }
+
+    const installed = creds?.installed || {};
+    const clientId = String(installed.client_id || "").trim();
+    const clientSecret = String(installed.client_secret || "").trim();
+
+    if (!clientId || !clientSecret || clientId.startsWith("YOUR_") || clientSecret.startsWith("YOUR_")) {
+        console.error("❌ ./creds.json contains empty or placeholder credentials.");
+        printCredsManualGuide(projectId);
+        console.log("👉 Update 'client_id' and 'client_secret' in ./creds.json, then run 'gas creds'.");
+        return false;
+    }
+
+    if (installed.project_id !== projectId) {
+        writeCredsFile(projectId, clientId, clientSecret);
+    }
+
+    const manifestUpdated = ensureManifestScopes();
+
+    if (forceReauth || !isClaspCredsLoggedIn(clientId)) {
+        console.log("🔐 Authenticating clasp with ./creds.json...");
+        clearClaspSessions();
+
+        const srcManifest = path.join(SRC_DIR, "appsscript.json");
+        const rootManifest = path.join(ROOT_DIR, "appsscript.json");
+        const copiedTempManifest = !fs.existsSync(rootManifest) && fs.existsSync(srcManifest);
+
+        try {
+            if (copiedTempManifest) {
+                fs.copyFileSync(srcManifest, rootManifest);
+            }
+            await runClaspLoginWithCreds();
+        } finally {
+            if (copiedTempManifest && fs.existsSync(rootManifest)) {
+                try { fs.rmSync(rootManifest, { force: true }); } catch (_) { }
+            }
+        }
+
+        if (!isClaspCredsLoggedIn(clientId)) {
+            const rcPath = findClaspRcFile() || path.join(os.homedir(), ".clasprc.json");
+            await authorizeScopesFallback(creds, rcPath);
+        }
+
+        if (!isClaspCredsLoggedIn(clientId)) {
+            console.error("❌ Failed to store local OAuth credentials with required scopes in .clasprc.json.");
+            return false;
+        }
+
+        console.log("📦 Syncing manifest scopes to Google Apps Script...");
+        compileViews();
+        runClaspArgs(["push", "-f"]);
+        syncApiExecutableDeployment(cfg);
+        console.log("✅ clasp authenticated with ./creds.json.");
+    } else if (manifestUpdated) {
+        compileViews();
+        runClaspArgs(["push", "-f"]);
+        syncApiExecutableDeployment(cfg);
+    }
+
+    return true;
+}
+
+function parseClaspRunOutput(rawOut) {
+    const text = String(rawOut || "").trim();
+    if (!text) return null;
+
+    const firstBrace = text.indexOf("{");
+    const lastBrace = text.lastIndexOf("}");
+    if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
+        return null;
+    }
+
+    const candidate = text.slice(firstBrace, lastBrace + 1);
+    try {
+        return JSON.parse(candidate);
+    } catch (_) {
+        try {
+            const evaluated = vm.runInNewContext(`(${candidate})`, Object.create(null), { timeout: 100 });
+            if (evaluated && typeof evaluated === "object") {
+                return JSON.parse(JSON.stringify(evaluated));
+            }
+        } catch (__) { }
+        return null;
+    }
+}
+
+function extractGasException(combinedText) {
+    const idx = combinedText.indexOf("Exception:");
+    if (idx === -1) return null;
+
+    return combinedText
+        .slice(idx)
+        .replace(/^Exception:\s*Exception:\s*/i, "Exception: ")
+        .trim();
+}
+
+function resolveLocalClaspScript() {
+    const searchPaths = [ROOT_DIR];
+    if (process.platform === "win32") {
+        const whereRes = spawnSync("where", ["clasp.cmd"], { encoding: "utf8" });
+        const firstCmd = String(whereRes.stdout || "").split(/\r?\n/)[0].trim();
+        if (firstCmd) {
+            searchPaths.push(path.join(path.dirname(firstCmd), "node_modules"));
+        }
+    }
+    try {
+        const pkgPath = require.resolve("@google/clasp/package.json", { paths: searchPaths });
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        const binRel = typeof pkg.bin === "string"
+            ? pkg.bin
+            : (pkg.bin && pkg.bin.clasp);
+        if (binRel) {
+            const absBin = path.resolve(path.dirname(pkgPath), binRel);
+            if (fs.existsSync(absBin)) return absBin;
+        }
+    } catch (_) { }
+    return null;
+}
+
+function execClaspSync(claspArgs, options = {}) {
+    const localClasp = resolveLocalClaspScript();
+    if (localClasp) {
+        return spawnSync(process.execPath, [localClasp, ...claspArgs], {
+            cwd: ROOT_DIR,
+            shell: false,
+            ...options
+        });
+    }
+    return spawnBinSync("npx", ["--quiet", "clasp", ...claspArgs], options);
+}
+
+function tryClaspRun(fnName, payloadObj, verbose = false) {
+    const hasPayload = payloadObj !== null && payloadObj !== undefined;
+    const args = ["run", fnName];
+    if (hasPayload) {
+        args.push("-p", JSON.stringify([payloadObj]));
+    }
+
+    const proc = execClaspSync(args, {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"]
+    });
+
+    const stdout = String(proc.stdout || "").trim();
+    const stderr = String(proc.stderr || "")
+        .split(/\r?\n/)
+        .filter((line) => !line.trim().startsWith("npm notice"))
+        .join("\n")
+        .trim();
+    const combined = [stderr, stdout].filter(Boolean).join("\n");
+
+    const gasException = extractGasException(combined);
+    if (gasException) {
+        if (verbose) {
+            console.error(`❌ GAS ${gasException}`);
+            if (gasException.includes("Required permissions:")) {
+                console.error("👉 Run 'gas push -f' and 'gas creds --force' (check all permission boxes in browser) to grant the required scopes.");
+            }
+        }
+        return { __gasException: gasException };
+    }
+
+    const parsed = parseClaspRunOutput(stdout);
+    if (parsed) {
+        return parsed;
+    }
+
+    if (proc.status === 0 && stdout) {
+        return stdout;
+    }
+
+    if (verbose) {
+        if (proc.status !== 0) {
+            console.error(`❌ clasp run ${fnName} failed (exit code ${proc.status}):\n${combined || "(no output)"}`);
+        } else {
+            console.log(`ℹ️  Raw clasp output:\n${combined || "(empty response)"}`);
+        }
+    }
+
+    return null;
+}
+
+function printRemoteRollback(res) {
+    if (typeof res === "string") {
+        console.log(`✅ Remote Rollback: ${res}`);
+        return;
+    }
+
+    if (res && res.status === false) {
+        console.error(`❌ Remote rollback failed: ${res.message || JSON.stringify(res)}`);
+        process.exit(1);
+    }
+
+    const list = Array.isArray(res?.rolled_back)
+        ? res.rolled_back
+        : Array.isArray(res?.rolledBack)
+            ? res.rolledBack
+            : null;
+
+    if (list && list.length === 0) {
+        console.log("✅ Nothing to rollback. No remote migration batches found.");
+    } else if (list && list.length > 0) {
+        console.log(`✅ Remote Rollback (${list.length}): ${list.join(", ")}`);
+    } else if (res?.message) {
+        console.log(`✅ Remote Rollback: ${res.message}`);
+    } else {
+        console.log(`✅ Remote Rollback: ${JSON.stringify(res)}`);
+    }
+}
+
+function printRemoteMigration(mig) {
+    if (!mig) {
+        console.log("⚠️  No migration status returned from Google Apps Script.");
+        return;
+    }
+
+    if (typeof mig === "string") {
+        console.log(`✅ Remote Migrate: ${mig}`);
+        return;
+    }
+
+    const list = Array.isArray(mig.migrated)
+        ? mig.migrated
+        : Array.isArray(mig.ran)
+            ? mig.ran
+            : null;
+
+    if (list && list.length === 0) {
+        console.log("✅ Nothing to migrate. All remote migrations are up to date.");
+    } else if (list && list.length > 0) {
+        console.log(`✅ Remote Migrate (${list.length}): ${list.join(", ")}`);
+    } else if (mig.message) {
+        console.log(`✅ Remote Migrate: ${mig.message}`);
+    } else {
+        console.log(`✅ Remote Migrate: ${JSON.stringify(mig)}`);
+    }
+}
+
+function formatSeederEntry(item, hideCount = false) {
+    if (typeof item === "string") return item;
+    if (!item || typeof item !== "object") return null;
+
+    const hasCount = !hideCount && item.count !== undefined && item.count !== null;
+    const hasTable = item.table !== undefined && item.table !== null && item.table !== "";
+
+    if (hasTable && hasCount) {
+        return `${item.table} (${item.count} records)`;
+    }
+
+    if (hasTable) {
+        return `${item.table}`;
+    }
+
+    if (hasCount) {
+        return `${item.count} records`;
+    }
+
+    if (item.seeder) {
+        const inner = Array.isArray(item.result)
+            ? item.result.flat(Infinity).filter((v) => v !== null && v !== undefined)
+            : item.result !== null && item.result !== undefined
+                ? [item.result]
+                : [];
+
+        if (inner.length === 0) {
+            return `${item.seeder} (seeded)`;
+        }
+
+        const innerText = inner.map((v) => formatSeederEntry(v, hideCount)).filter(Boolean).join(", ");
+        if (!innerText) {
+            return `${item.seeder} (seeded)`;
+        }
+
+        return innerText.startsWith("(")
+            ? `${item.seeder} ${innerText}`
+            : `${item.seeder} -> ${innerText}`;
+    }
+
+    return null;
+}
+
+function printSeederSummary(seeder, label = "Remote Seeder") {
+    const hideCount = flags.includes("--no-count");
+
+    if (!seeder) {
+        console.error(`❌ ${label}: No seeder status returned.`);
+        return false;
+    }
+
+    if (typeof seeder === "string") {
+        console.log(`✅ ${label}: ${seeder}`);
+        return true;
+    }
+
+    if (seeder.status === false) {
+        console.error(`❌ ${label}: ${seeder.message || JSON.stringify(seeder)}`);
+        return false;
+    }
+
+    if (Array.isArray(seeder.results)) {
+        const items = seeder.results
+            .flat(Infinity)
+            .filter((item) => item !== null && item !== undefined);
+
+        if (items.length === 0) {
+            console.log(`✅ ${label}: ${seeder.message || "Database seeded successfully."}`);
+            return true;
+        }
+
+        const formatted = items.map((item) => formatSeederEntry(item, hideCount)).filter(Boolean);
+        const summary = formatted.length > 0
+            ? formatted.join(", ")
+            : (seeder.message || "Database seeded successfully.");
+
+        console.log(`✅ ${label}: ${summary}`);
+        return true;
+    }
+
+    const single = formatSeederEntry(seeder, hideCount);
+    if (single) {
+        console.log(`✅ ${label}: ${single}`);
+        return true;
+    }
+
+    if (seeder.message) {
+        console.log(`✅ ${label}: ${seeder.message}`);
+    } else {
+        console.log(`✅ ${label}: ${JSON.stringify(seeder)}`);
+    }
+    return true;
+}
+
+function maskSecret(val) {
+    const str = String(val || "").trim();
+    if (!str) return "(Not set)";
+    if (str.length <= 12) return "********";
+    return `${str.slice(0, 10)}...${str.slice(-4)}`;
+}
+
+function printSetupSummary(info, fallbackUrl, showFreshGuide = true) {
+    console.log("\n========================================================");
+    console.log("📋 SCRIPT PROPERTIES SUMMARY");
+    console.log("========================================================");
+    console.log(`SHEET_ID   : ${info.SHEET_ID || "(Not set)"}${info.generated_sheet ? " (newly generated)" : ""}`);
+    console.log(`BASE_URL   : ${info.BASE_URL || fallbackUrl || "(Not set)"}`);
+    console.log(`APP_KEY    : ${maskSecret(info.APP_KEY)}${info.generated_app_key ? " (newly generated)" : ""}`);
+    if (info.env_mode || info.sheet_mode) {
+        console.log(`Sync Policy: env=${info.env_mode || "merge"}, sheet=${info.sheet_mode || "keep"}`);
+    }
+    if (info.SHEET_URL) {
+        console.log(`Spreadsheet: ${info.SHEET_URL}`);
+    }
+    if (showFreshGuide) {
+        console.log("--------------------------------------------------------");
+        console.log("💡 Zero-Prompt Deploy (.env):");
+        console.log("   GAS_DEPLOY_ENV_SYNC=keep      # ask | keep | merge | overwrite");
+        console.log("   GAS_DEPLOY_SHEET_MODE=keep    # ask | keep | env | generate");
+        console.log("   GAS_DEPLOY_AUTO_KEY=true      # true | false");
+        console.log("💡 Fresh Deploy (new Spreadsheet + full .env overwrite):");
+        console.log("   gas deploy --fresh --migrate --seed");
+    }
+    console.log("========================================================\n");
+}
+
+function printManualSetupReminder(webAppUrl) {
+    console.log("\n========================================================");
+    console.log("📋 GAS WORKSPACE INITIALIZATION (ONE-TIME SETUP)");
+    console.log("========================================================");
+    console.log("Public HTTP routes are locked (zero-bootstrap) for security.");
+    console.log("Run initial setup once as the script owner:");
+    console.log("1. Run 'gas open' to launch the GAS Web Editor.");
+    console.log("2. Select 'setupWorkspace' from the toolbar -> click Run -> Allow.");
+    if (webAppUrl) {
+        console.log("3. In Project Settings -> Script Properties, verify BASE_URL is set to:");
+        console.log(`   ${webAppUrl}`);
+    }
+    console.log("--------------------------------------------------------");
+    console.log("💡 For automated CLI sync & fresh deploys, configure 'gas creds' once,");
+    console.log("   then use: gas deploy --fresh --migrate --seed");
+    console.log("========================================================\n");
+}
+
+function generateAppKey() {
+    return "base64:" + crypto.randomBytes(32).toString("base64");
+}
+
+function readEnvKey(envPath, key) {
+    if (!fs.existsSync(envPath)) return "";
+    const content = fs.readFileSync(envPath, "utf8");
+    const escapedKey = String(key).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(`^[ \\t]*${escapedKey}[ \\t]*=[ \\t]*([^\\r\\n]*)$`, "m");
+    const match = content.match(regex);
+    if (!match) return "";
+    return match[1].trim().replace(/^["']|["']$/g, "");
+}
+
+function upsertEnvKey(envPath, key, value) {
+    let lines = fs.existsSync(envPath)
+        ? fs.readFileSync(envPath, "utf8").split(/\r?\n/)
+        : [];
+
+    const pattern = new RegExp(`^\\s*${key}\\s*=`);
+    let replaced = false;
+    lines = lines.map((line) => {
+        if (pattern.test(line)) {
+            replaced = true;
+            return `${key}="${value}"`;
+        }
+        return line;
+    });
+
+    if (!replaced) {
+        if (lines.length && lines[lines.length - 1] !== "") {
+            lines.push("");
+        }
+        lines.push(`${key}="${value}"`);
+    }
+
+    fs.writeFileSync(envPath, lines.join("\n").replace(/\n*$/, "\n"), "utf8");
+}
+
+function filterAppEnv(rawEnv) {
+    const filtered = {};
+    if (!rawEnv || typeof rawEnv !== "object") return filtered;
+    for (const [k, v] of Object.entries(rawEnv)) {
+        const cleanKey = String(k || "").trim();
+        if (!cleanKey || cleanKey.startsWith("GAS_DEPLOY_")) continue;
+        filtered[cleanKey] = v;
+    }
+    return filtered;
+}
+
+function resolveBaseUrl(envObj, fallbackUrl = "") {
+    const envBaseUrl = String((envObj && envObj.BASE_URL) || "").trim().replace(/\/+$/g, "");
+    return envBaseUrl || String(fallbackUrl || "").trim().replace(/\/+$/g, "");
+}
+
+function inspectRemoteWorkspace() {
+    if (!fs.existsSync(CREDS_FILE)) {
+        return null;
+    }
+    const direct = tryClaspRun("inspectWorkspace", null, false);
+    if (direct && !direct.__gasException && typeof direct === "object" && direct.status) {
+        return direct;
+    }
+    const fallback = tryClaspRun("setupWorkspace", { dryRun: true }, false);
+    if (fallback && !fallback.__gasException && typeof fallback === "object" && fallback.status) {
+        return fallback;
+    }
+    return null;
+}
+
+function computeEnvDiff(appEnv, remoteProps) {
+    const protectedKeys = new Set(["SHEET_ID", "APP_KEY", "BASE_URL"]);
+    const added = [];
+    const changed = [];
+
+    for (const [key, rawVal] of Object.entries(appEnv)) {
+        if (protectedKeys.has(key)) continue;
+        const localVal = String(rawVal ?? "").trim();
+        if (localVal === "") continue;
+
+        const hasRemote = Object.prototype.hasOwnProperty.call(remoteProps, key) &&
+            String(remoteProps[key] ?? "").trim() !== "";
+        const remoteVal = hasRemote ? String(remoteProps[key]).trim() : "";
+
+        if (!hasRemote) {
+            added.push(key);
+        } else if (remoteVal !== localVal) {
+            changed.push(key);
+        }
+    }
+
+    return { added, changed };
+}
+
+function normalizeEnvSyncPolicy(rawVal, isFresh) {
+    const val = String(rawVal ?? "").trim().toLowerCase();
+    if (!val) return isFresh ? "overwrite" : "ask";
+    if (["true", "1", "yes", "on", "merge"].includes(val)) return "merge";
+    if (["false", "0", "no", "off", "keep"].includes(val)) return "keep";
+    if (val === "overwrite") return "overwrite";
+    if (val === "ask") return "ask";
+    return isFresh ? "overwrite" : "ask";
+}
+
+function normalizeSheetPolicy(rawVal, isFresh) {
+    const val = String(rawVal ?? "").trim().toLowerCase();
+    if (!val) return isFresh ? "generate" : "ask";
+    if (["true", "1", "yes", "on", "env"].includes(val)) return "env";
+    if (["false", "0", "no", "off", "keep"].includes(val)) return "keep";
+    if (val === "generate") return "generate";
+    if (val === "ask") return "ask";
+    return isFresh ? "generate" : "ask";
+}
+
+async function resolveDeploySyncPlan(cfg, remoteState, fallbackUrl = "") {
+    const envPath = path.join(ROOT_DIR, ".env");
+    const rawEnv = loadLocalEnv(envPath);
+    const appEnv = filterAppEnv(rawEnv);
+
+    const isFresh = hasFlag("--fresh");
+    const nonInteractive = hasFlag("--yes", "-y") || !process.stdin.isTTY || !process.stdout.isTTY;
+
+    const envSyncPolicy = normalizeEnvSyncPolicy(
+        getFlagValue("--env-sync") ?? rawEnv.GAS_DEPLOY_ENV_SYNC,
+        isFresh
+    );
+    const sheetPolicy = normalizeSheetPolicy(
+        getFlagValue("--sheet") ?? rawEnv.GAS_DEPLOY_SHEET_MODE,
+        isFresh
+    );
+
+    const autoKeyRaw = String(rawEnv.GAS_DEPLOY_AUTO_KEY ?? "true").trim().toLowerCase();
+    const autoGenerateKey = !["false", "0", "no", "off"].includes(autoKeyRaw);
+
+    const remoteProps = (remoteState && remoteState.properties && typeof remoteState.properties === "object")
+        ? { ...remoteState.properties }
+        : {};
+    if (remoteState && typeof remoteState === "object") {
+        for (const k of ["SHEET_ID", "APP_KEY", "BASE_URL"]) {
+            if (!remoteProps[k] && typeof remoteState[k] === "string" && remoteState[k].trim() !== "") {
+                remoteProps[k] = remoteState[k].trim();
+            }
+        }
+    }
+
+    const definedRemoteKeys = Object.keys(remoteProps).filter(
+        (k) => String(remoteProps[k] ?? "").trim() !== ""
+    );
+    const remoteExists = Boolean(
+        remoteState && (remoteState.exists === true || definedRemoteKeys.length > 0)
+    );
+
+    const remoteAppKey = String(remoteProps.APP_KEY || "").trim();
+    const localAppKey = String(appEnv.APP_KEY || cfg.appKey || readEnvKey(envPath, "APP_KEY") || "").trim();
+    let resolvedAppKey = "";
+    let forceAppKey = false;
+
+    if (!remoteExists || !remoteAppKey) {
+        if (localAppKey) {
+            resolvedAppKey = localAppKey;
+            forceAppKey = true;
+            if (cfg.appKey !== localAppKey) {
+                cfg.appKey = localAppKey;
+                writeClaspConfig(cfg);
+            }
+            console.log("🔑 Defining Script Properties APP_KEY from local .env.");
+        } else if (autoGenerateKey || isFresh) {
+            resolvedAppKey = generateAppKey();
+            forceAppKey = true;
+            upsertEnvKey(envPath, "APP_KEY", resolvedAppKey);
+            cfg.appKey = resolvedAppKey;
+            writeClaspConfig(cfg);
+            console.log(`🔑 Auto-generated APP_KEY (${maskSecret(resolvedAppKey)}) and saved to .env.`);
+        } else if (!nonInteractive) {
+            console.log("\n🔐 APP_KEY is not defined in Script Properties or .env.");
+            const ans = await askQuestion("Generate a new APP_KEY now? [Y/n]: ");
+            if (!["n", "no"].includes(ans.toLowerCase())) {
+                resolvedAppKey = generateAppKey();
+                forceAppKey = true;
+                upsertEnvKey(envPath, "APP_KEY", resolvedAppKey);
+                cfg.appKey = resolvedAppKey;
+                writeClaspConfig(cfg);
+                console.log(`🔑 Generated APP_KEY (${maskSecret(resolvedAppKey)}) and saved to .env.`);
+            }
+        } else {
+            console.log("⚠️  APP_KEY is not defined in Script Properties or .env (set APP_KEY in .env or GAS_DEPLOY_AUTO_KEY=true).");
+        }
+    } else {
+        if (localAppKey && localAppKey !== remoteAppKey && (envSyncPolicy === "overwrite" || isFresh)) {
+            resolvedAppKey = localAppKey;
+            forceAppKey = true;
+            console.log("🔑 Overwriting Script Properties APP_KEY with local .env APP_KEY.");
+        } else {
+            resolvedAppKey = remoteAppKey;
+            if (!localAppKey) {
+                upsertEnvKey(envPath, "APP_KEY", remoteAppKey);
+                console.log("🔑 Synced existing Script Properties APP_KEY into local .env.");
+            } else if (localAppKey !== remoteAppKey) {
+                console.log("🛡️  Preserved existing Script Properties APP_KEY (differs from local .env).");
+            }
+            if (cfg.appKey !== remoteAppKey) {
+                cfg.appKey = remoteAppKey;
+                writeClaspConfig(cfg);
+            }
+        }
+    }
+
+    if (resolvedAppKey) {
+        appEnv.APP_KEY = resolvedAppKey;
+    } else {
+        delete appEnv.APP_KEY;
+    }
+
+    const remoteSheetId = String(remoteProps.SHEET_ID || "").trim();
+    const localSheetId = String(appEnv.SHEET_ID || readEnvKey(envPath, "SHEET_ID") || "").trim();
+    let sheetMode = "keep";
+    let customSheetId = "";
+
+    if (!remoteExists || !remoteSheetId) {
+        if (localSheetId && sheetPolicy !== "generate" && !isFresh) {
+            sheetMode = "env";
+            console.log(`📄 Defining SHEET_ID from .env: ${localSheetId}`);
+        } else if (sheetPolicy === "ask" && !nonInteractive && !isFresh && remoteExists) {
+            console.log("\n📄 SHEET_ID is not defined yet in Script Properties or .env.");
+            console.log("   [1] Auto-generate a new Google Spreadsheet (default)");
+            console.log("   [2] Enter an existing Google Spreadsheet ID");
+            const choice = await askQuestion("Select SHEET_ID option [1/2] (default: 1): ");
+            if (choice === "2") {
+                const entered = await askQuestion("Enter existing SHEET_ID: ");
+                if (entered) {
+                    sheetMode = "custom";
+                    customSheetId = entered;
+                    upsertEnvKey(envPath, "SHEET_ID", entered);
+                } else {
+                    sheetMode = "generate";
+                }
+            } else {
+                sheetMode = "generate";
+            }
+        } else {
+            sheetMode = "generate";
+            console.log("📄 SHEET_ID not defined in Script Properties/.env; will auto-generate a new Google Spreadsheet.");
+        }
+    } else {
+        if (sheetPolicy === "ask" && !nonInteractive) {
+            console.log(`\n📄 SHEET_ID is already defined in Script Properties: ${remoteSheetId}`);
+            if (localSheetId && localSheetId !== remoteSheetId) {
+                console.log(`   (Local .env SHEET_ID is different: ${localSheetId})`);
+            }
+            console.log("   [1] Keep current Script Properties SHEET_ID (default)");
+            console.log("   [2] Change SHEET_ID (enter new ID or use .env value)");
+            console.log("   [3] Generate a brand new Google Spreadsheet");
+            const choice = await askQuestion("Select SHEET_ID option [1/2/3] (default: 1): ");
+
+            if (choice === "2") {
+                const hint = localSheetId ? ` [${localSheetId}]` : "";
+                const entered = await askQuestion(`Enter new SHEET_ID${hint}: `);
+                const chosenId = entered || localSheetId;
+                if (chosenId) {
+                    sheetMode = "custom";
+                    customSheetId = chosenId;
+                    upsertEnvKey(envPath, "SHEET_ID", chosenId);
+                    console.log(`📄 Will update SHEET_ID to: ${chosenId}`);
+                } else {
+                    console.log("⚠️  Empty SHEET_ID entered. Keeping existing Script Properties SHEET_ID.");
+                    sheetMode = "keep";
+                }
+            } else if (choice === "3") {
+                sheetMode = "generate";
+                console.log("📄 Will generate a brand new Google Spreadsheet.");
+            } else {
+                sheetMode = "keep";
+                console.log("🛡️  Keeping existing Script Properties SHEET_ID.");
+            }
+        } else if (sheetPolicy === "env") {
+            if (localSheetId) {
+                sheetMode = "env";
+                console.log(`📄 Updating SHEET_ID from .env: ${localSheetId}`);
+            } else {
+                sheetMode = "keep";
+                console.log("⚠️  GAS_DEPLOY_SHEET_MODE=env/true requested, but .env SHEET_ID is empty. Keeping existing SHEET_ID.");
+            }
+        } else if (sheetPolicy === "generate") {
+            sheetMode = "generate";
+            console.log("📄 Generating a brand new Google Spreadsheet (explicit policy).");
+        } else {
+            sheetMode = "keep";
+            console.log(`🛡️  Keeping existing Script Properties SHEET_ID (${remoteSheetId}).`);
+        }
+    }
+
+    if (sheetMode === "custom" && customSheetId) {
+        appEnv.SHEET_ID = customSheetId;
+    } else if (sheetMode === "env" && localSheetId) {
+        appEnv.SHEET_ID = localSheetId;
+    } else {
+        delete appEnv.SHEET_ID;
+    }
+
+    const resolvedUrl = resolveBaseUrl(appEnv, fallbackUrl);
+    if (resolvedUrl) {
+        appEnv.BASE_URL = resolvedUrl;
+    } else {
+        delete appEnv.BASE_URL;
+    }
+
+    let envMode = "merge";
+    if (!remoteExists) {
+        envMode = "overwrite";
+        console.log("⚙️  Script Properties not initialized yet; defining all properties from .env.");
+    } else if (envSyncPolicy === "ask") {
+        const diff = computeEnvDiff(appEnv, remoteProps);
+        if (diff.added.length === 0 && diff.changed.length === 0) {
+            envMode = "keep";
+            console.log("✅ Script Properties are already in sync with .env.");
+        } else if (!nonInteractive) {
+            console.log("\n⚙️  Script Properties already exist on GAS:");
+            if (diff.added.length > 0) {
+                console.log(`   + New keys in .env      : ${diff.added.join(", ")}`);
+            }
+            if (diff.changed.length > 0) {
+                console.log(`   ~ Modified keys in .env : ${diff.changed.join(", ")}`);
+            }
+            console.log("   [1] keep      - Keep existing Script Properties, only add missing keys (default)");
+            console.log("   [2] merge     - Update modified keys from .env (respects SHEET_ID & APP_KEY rules)");
+            console.log("   [3] overwrite - Overwrite all keys from .env");
+            const modeChoice = await askQuestion("Update Script Properties? [1/2/3] (default: 1): ");
+            if (modeChoice === "2" || modeChoice.toLowerCase() === "merge") {
+                envMode = "merge";
+            } else if (modeChoice === "3" || modeChoice.toLowerCase() === "overwrite") {
+                envMode = "overwrite";
+            } else {
+                envMode = "keep";
+            }
+        } else {
+            envMode = "keep";
+            console.log("🛡️  Non-interactive mode: keeping existing Script Properties (set GAS_DEPLOY_ENV_SYNC=merge/true to update).");
+        }
+    } else {
+        envMode = envSyncPolicy;
+        console.log(`⚙️  Applying explicit Script Properties sync mode: ${envMode}`);
+    }
+
+    return {
+        appEnv,
+        baseUrl: resolvedUrl,
+        envMode,
+        sheetMode,
+        customSheetId,
+        appKey: resolvedAppKey,
+        forceAppKey,
+        autoGenerateKey,
+        fresh: isFresh
+    };
+}
+
+async function generateAppKeyCommand() {
+    const hasClasp = fs.existsSync(CLASP_FILE);
+    const cfg = hasClasp ? readClaspConfig() : {};
+    const isForce = flags.includes("-f") || flags.includes("--force");
+    const envPath = path.join(ROOT_DIR, ".env");
+    const existing = String(cfg.appKey || "").trim() || readEnvKey(envPath, "APP_KEY");
+
+    if (existing && !isForce) {
+        console.log("ℹ️  APP_KEY is already configured. Pass --force to generate and overwrite with a new key.");
+        return;
+    }
+
+    const newKey = generateAppKey();
+    upsertEnvKey(envPath, "APP_KEY", newKey);
+
+    if (hasClasp) {
+        cfg.appKey = newKey;
+        writeClaspConfig(cfg);
+    }
+
+    console.log(`✅ Generated APP_KEY: ${newKey}`);
+    console.log("📄 Saved to .env" + (hasClasp ? " and .clasp.json." : "."));
+
+    if (hasClasp) {
+        const appEnv = filterAppEnv(loadLocalEnv(envPath));
+        appEnv.APP_KEY = newKey;
+        const syncRes = tryClaspRun("setupWorkspace", {
+            env: appEnv,
+            envMode: "keep",
+            sheetMode: "keep",
+            appKey: newKey,
+            forceAppKey: true,
+            migrate: false,
+            seed: false,
+            webAppUrl: resolveBaseUrl(appEnv, cfg.webAppUrl || "")
+        });
+        if (syncRes && !syncRes.__gasException && syncRes.status) {
+            console.log("☁️  Synced APP_KEY to GAS Script Properties.");
+        } else {
+            console.log("👉 Run 'gas push' or 'gas deploy' to sync APP_KEY to GAS Script Properties.");
+        }
+    }
+}
+
+async function pushAndSyncGas() {
+    const cfg = readClaspConfig();
+    const isForce = flags.includes("-f") || flags.includes("--force");
+    const shouldMigrate = flags.includes("--migrate");
+    const shouldSeed = flags.includes("--seed");
+    const showSetup = flags.includes("--setup");
+
+    compileViews();
+    runClaspArgs(isForce ? ["push", "-f"] : ["push"]);
+    syncApiExecutableDeployment(cfg);
+
+    const hasCreds = fs.existsSync(CREDS_FILE);
+    if (shouldMigrate || shouldSeed || hasCreds) {
+        const ready = await setupRemoteCredentials(cfg, false);
+        if (!ready) process.exit(1);
+    }
+
+    const remoteState = inspectRemoteWorkspace();
+    const plan = await resolveDeploySyncPlan(cfg, remoteState, cfg.webAppUrl || "");
+    const baseUrl = plan.baseUrl;
+
+    if (!fs.existsSync(CREDS_FILE)) {
+        console.log("⚠️  Automatic Script Properties sync skipped because './creds.json' is not configured.");
+        console.log("👉 Run 'gas creds' once to enable automatic .env -> Script Properties sync, or run 'setupWorkspace' manually in GAS Editor.");
+        printManualSetupReminder(baseUrl);
+        return;
+    }
+
+    console.log("☁️  Syncing Script Properties to Google Apps Script...");
+    const remoteRes = tryClaspRun(
+        "setupWorkspace",
+        {
+            env: plan.appEnv,
+            envMode: plan.envMode,
+            sheetMode: plan.sheetMode,
+            customSheetId: plan.customSheetId,
+            appKey: plan.appKey,
+            forceAppKey: plan.forceAppKey,
+            autoGenerateKey: plan.autoGenerateKey,
+            fresh: plan.fresh,
+            migrate: true,
+            seed: shouldSeed,
+            webAppUrl: baseUrl
+        },
+        true
+    );
+
+    if (!remoteRes || remoteRes.__gasException || !remoteRes.status) {
+        console.error("❌ Failed to sync Script Properties on Google Apps Script. Ensure 'gas creds' is configured and an API Executable deployment is published.");
+        process.exit(1);
+    }
+
+    const envPath = path.join(ROOT_DIR, ".env");
+    if (remoteRes.SHEET_ID && (remoteRes.generated_sheet || !readEnvKey(envPath, "SHEET_ID"))) {
+        upsertEnvKey(envPath, "SHEET_ID", remoteRes.SHEET_ID);
+    }
+    if (remoteRes.APP_KEY && (remoteRes.generated_app_key || !readEnvKey(envPath, "APP_KEY"))) {
+        upsertEnvKey(envPath, "APP_KEY", remoteRes.APP_KEY);
+    }
+    if (remoteRes.APP_KEY) {
+        cfg.appKey = remoteRes.APP_KEY;
+    }
+    cfg.initialized = true;
+    writeClaspConfig(cfg);
+
+    printRemoteMigration(remoteRes.migration);
+    if (shouldSeed) {
+        printSeederSummary(remoteRes.seeder, "Remote Seeder");
+    }
+    if (remoteRes.first_setup || remoteRes.generated_sheet || remoteRes.generated_app_key || showSetup) {
+        printSetupSummary(remoteRes, baseUrl, true);
+    }
+}
+
+async function deployGasWebApp(description) {
+    const cfg = readClaspConfig();
+    const desc = (description || "Deploy via GAS CLI").trim();
+    const shouldMigrate = flags.includes("--migrate");
+    const shouldSeed = flags.includes("--seed");
+
+    const hasCreds = fs.existsSync(CREDS_FILE);
+    if (shouldMigrate || shouldSeed || hasCreds) {
+        const ready = await setupRemoteCredentials(cfg, false);
+        if (!ready) process.exit(1);
+    }
+
+    console.log("📦 Pushing latest code to Google Apps Script...");
+    compileViews();
+    runClaspArgs(["push", "-f"]);
+
+    const existing = resolveWebAppDeployment(cfg);
+    const deployArgs = existing
+        ? ["deploy", "-i", existing.deploymentId, "-d", desc]
+        : ["deploy", "-d", desc];
+
+    console.log(existing
+        ? `🔄 Updating Web App deployment (${existing.deploymentId})...`
+        : "🚀 Creating new Web App deployment...");
+
+    let deploymentId = existing?.deploymentId || "";
+    const deployProc = execClaspSync(deployArgs, {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"]
+    });
+
+    const out = String(deployProc.stdout || "");
+    const err = String(deployProc.stderr || "");
+    if (out) process.stdout.write(out);
+    if (err) process.stderr.write(err);
+
+    if (deployProc.status !== 0) {
+        process.exit(deployProc.status || 1);
+    }
+
+    const match = `${out}\n${err}`.match(/(AKfycb[a-zA-Z0-9_-]+)/);
+    if (match) deploymentId = match[1];
+
+    if (!deploymentId) {
+        console.error("❌ Failed to retrieve Deployment ID from clasp output.");
+        process.exit(1);
+    }
+
+    const webAppUrl = `https://script.google.com/macros/s/${deploymentId}/exec`;
+    cfg.deploymentId = deploymentId;
+    cfg.webAppUrl = webAppUrl;
+    writeClaspConfig(cfg);
+    console.log(`🌐 Web App URL: ${webAppUrl}`);
+
+    syncApiExecutableDeployment(cfg);
+
+    const remoteState = inspectRemoteWorkspace();
+    const plan = await resolveDeploySyncPlan(cfg, remoteState, webAppUrl);
+    const baseUrl = plan.baseUrl;
+
+    if (baseUrl !== webAppUrl) {
+        console.log(`🔗 Base URL   : ${baseUrl}`);
+    }
+
+    if (!fs.existsSync(CREDS_FILE)) {
+        console.log("⚠️  Automatic Script Properties sync skipped because './creds.json' is not configured.");
+        console.log("👉 Run 'gas creds' once to enable automatic .env -> Script Properties sync, or run 'setupWorkspace' manually in GAS Editor.");
+        printManualSetupReminder(baseUrl);
+        return;
+    }
+
+    console.log("☁️  Syncing Script Properties to Google Apps Script...");
+    const bootRes = tryClaspRun(
+        "setupWorkspace",
+        {
+            webAppUrl: baseUrl,
+            env: plan.appEnv,
+            envMode: plan.envMode,
+            sheetMode: plan.sheetMode,
+            customSheetId: plan.customSheetId,
+            appKey: plan.appKey,
+            forceAppKey: plan.forceAppKey,
+            autoGenerateKey: plan.autoGenerateKey,
+            fresh: plan.fresh,
+            migrate: shouldMigrate,
+            seed: shouldSeed
+        },
+        true
+    );
+
+    if (!bootRes || bootRes.__gasException || !bootRes.status) {
+        console.error("❌ Failed to sync Script Properties on Google Apps Script. Ensure 'gas creds' is configured and an API Executable deployment is published.");
+        process.exit(1);
+    }
+
+    const envPath = path.join(ROOT_DIR, ".env");
+    if (bootRes.SHEET_ID && (bootRes.generated_sheet || !readEnvKey(envPath, "SHEET_ID"))) {
+        upsertEnvKey(envPath, "SHEET_ID", bootRes.SHEET_ID);
+    }
+    if (bootRes.APP_KEY && (bootRes.generated_app_key || !readEnvKey(envPath, "APP_KEY"))) {
+        upsertEnvKey(envPath, "APP_KEY", bootRes.APP_KEY);
+    }
+    if (bootRes.APP_KEY) {
+        cfg.appKey = bootRes.APP_KEY;
+    }
+    cfg.initialized = true;
+    writeClaspConfig(cfg);
+
+    if (shouldMigrate) {
+        printRemoteMigration(bootRes.migration);
+    }
+    if (shouldSeed) {
+        printSeederSummary(bootRes.seeder, "Remote Seeder");
+    }
+    printSetupSummary(bootRes, baseUrl, true);
+}
+
+function writeSrcFile(relPath, content) {
+    const target = path.join(SRC_DIR, relPath);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    if (fs.existsSync(target)) {
+        console.log(`[SKIPPED] src/${relPath} already exists.`);
+        return;
+    }
+    fs.writeFileSync(target, content, "utf8");
+    console.log(`[CREATED] src/${relPath}`);
+}
+
+function normalizeEntityName(rawName) {
+    const pascal = toPascalCase(rawName);
+    const stripped = pascal.replace(/(Controller|Seeder|Model)$/, "");
+    return stripped || pascal;
+}
+
+function createModel(rawName) {
+    const modelName = normalizeEntityName(rawName);
+    const tableName = pluralizeSnake(toSnakeCase(modelName));
+    const content = `class ${modelName} extends Model {
+    constructor() {
+        super();
+        // this.table = "${tableName}";
+        // this.primaryKey = "id";
+        // this.timestamps = true;
+        // this.softDeletes = true;
+
+        // Define either fillable or guarded (required for mass-assignment):
+        this.fillable = [
+            "name"
+        ];
+
+        // this.guarded = [
+        //     "id"
+        // ];
+
+        // Optional output redaction (independent of fillable/guarded):
+        this.hidden = [
+            "deleted_at"
+        ];
+
+        this.casts = {
+            // is_active: "boolean",
+            // metadata: "json"
+        };
+    }
+
+    // parent() {
+    //     return this.belongsTo(ParentModel);
+    // }
+
+    // items() {
+    //     return this.hasMany(ItemModel);
+    // }
+}
+`;
+    writeSrcFile(`app/Models/${modelName}.js`, content);
+    return modelName;
+}
+
+function createMigration(rawName) {
+    const pascalName = toPascalCase(rawName);
+    const snakeName = toSnakeCase(pascalName);
+    const ts = timestamp();
+    const migrationId = `${ts}_${snakeName}`;
+    const filename = `Migration_${ts}_${pascalName}.js`;
+
+    const createMatch = snakeName.match(/^create_(.+)_table$/);
+    const addColMatch = snakeName.match(/^add_(.+)_to_(.+)_table$/);
+    const dropColMatch = snakeName.match(/^(?:drop|remove)_(.+)_from_(.+)_table$/);
+
+    let body;
+    if (createMatch) {
+        const tableName = createMatch[1];
+        body = `Migration.register({
+    name: "${migrationId}",
+
+    up: function () {
+        Schema.create("${tableName}", function (table) {
+            table.id();
+            table.string("name");
+            table.timestamps();
+            table.softDeletes();
+        });
+    },
+
+    down: function () {
+        Schema.dropIfExists("${tableName}");
+    }
+});
+`;
+    } else if (addColMatch) {
+        const [, colName, targetTable] = addColMatch;
+        body = `Migration.register({
+    name: "${migrationId}",
+
+    up: function () {
+        Schema.table("${targetTable}", function (table) {
+            table.string("${colName}");
+        });
+    },
+
+    down: function () {
+        Schema.table("${targetTable}", function (table) {
+            table.dropColumn("${colName}");
+        });
+    }
+});
+`;
+    } else if (dropColMatch) {
+        const [, droppedCol, fromTable] = dropColMatch;
+        body = `Migration.register({
+    name: "${migrationId}",
+
+    up: function () {
+        Schema.table("${fromTable}", function (table) {
+            table.dropColumn("${droppedCol}");
+        });
+    },
+
+    down: function () {
+        Schema.table("${fromTable}", function (table) {
+            table.string("${droppedCol}");
+        });
+    }
+});
+`;
+    } else {
+        body = `Migration.register({
+    name: "${migrationId}",
+
+    up: function () {
+        Schema.table("table_name", function (table) {
+            // table.string("new_column").after("id");
+        });
+    },
+
+    down: function () {
+        Schema.table("table_name", function (table) {
+            // table.dropColumn("new_column");
+        });
+    }
+});
+`;
+    }
+
+    writeSrcFile(`database/migrations/${filename}`, body);
+}
+
+function createController(rawName, modeFlag) {
+    const className = toPascalCase(rawName).endsWith("Controller")
+        ? toPascalCase(rawName)
+        : `${toPascalCase(rawName)}Controller`;
+
+    const baseName = className.replace(/Controller$/, "");
+    const snakeBase = toSnakeCase(baseName);
+    const viewFolder = pluralizeSnake(snakeBase);
+    const mode = String(modeFlag || "--plain").toLowerCase();
+
+    let content = "";
+
+    if (mode === "--resource" || mode === "-r") {
+        content = `class ${className} extends Controller {
+    index(request) {
+        if (request.wantsJson()) {
+            return ${baseName}.datatable(request);
+        }
+
+        return view("${viewFolder}.index", {
+            items: ${baseName}.all()
+        });
+    }
+
+    create(request) {
+        return view("${viewFolder}.create");
+    }
+
+    store(request) {
+        var data = request.only(["name"]);
+        var validation = Validator.make(data, {
+            name: "required|string|max:255"
+        });
+        if (validation.fails()) {
+            return failResponse("Validation failed.", 422, { errors: validation.errors() });
+        }
+
+        return ${baseName}.create(data);
+    }
+
+    show(request, id) {
+        var item = ${baseName}.find(id);
+        if (!item) {
+            return failResponse("${baseName} not found.", 404);
+        }
+
+        if (request.wantsJson()) {
+            return { status: true, code: 200, data: item };
+        }
+
+        return view("${viewFolder}.show", {
+            item: item
+        });
+    }
+
+    edit(request, id) {
+        var item = ${baseName}.find(id);
+        if (!item) {
+            return failResponse("${baseName} not found.", 404);
+        }
+
+        return view("${viewFolder}.edit", {
+            item: item
+        });
+    }
+
+    update(request, id) {
+        var item = ${baseName}.find(id);
+        if (!item) {
+            return failResponse("${baseName} not found.", 404);
+        }
+
+        var data = request.only(["name"]);
+        var validation = Validator.make(data, {
+            name: "required|string|max:255"
+        });
+        if (validation.fails()) {
+            return failResponse("Validation failed.", 422, { errors: validation.errors() });
+        }
+
+        return item.update(data);
+    }
+
+    destroy(request, id) {
+        var item = ${baseName}.find(id);
+        if (!item) {
+            return failResponse("${baseName} not found.", 404);
+        }
+
+        return item.delete();
+    }
+}
+`;
+    } else if (mode === "--api") {
+        content = `class ${className} extends Controller {
+    index(request) {
+        return ${baseName}.datatable(request);
+    }
+
+    store(request) {
+        var data = request.only(["name"]);
+        var validation = Validator.make(data, {
+            name: "required|string|max:255"
+        });
+        if (validation.fails()) {
+            return failResponse("Validation failed.", 422, { errors: validation.errors() });
+        }
+
+        return ${baseName}.create(data);
+    }
+
+    show(request, id) {
+        var item = ${baseName}.find(id);
+        if (!item) {
+            return failResponse("${baseName} not found.", 404);
+        }
+
+        return { status: true, code: 200, data: item };
+    }
+
+    update(request, id) {
+        var item = ${baseName}.find(id);
+        if (!item) {
+            return failResponse("${baseName} not found.", 404);
+        }
+
+        var data = request.only(["name"]);
+        var validation = Validator.make(data, {
+            name: "required|string|max:255"
+        });
+        if (validation.fails()) {
+            return failResponse("Validation failed.", 422, { errors: validation.errors() });
+        }
+
+        return item.update(data);
+    }
+
+    destroy(request, id) {
+        var item = ${baseName}.find(id);
+        if (!item) {
+            return failResponse("${baseName} not found.", 404);
+        }
+
+        return item.delete();
+    }
+}
+`;
+    } else {
+        content = `class ${className} extends Controller {
+    //
+}
+`;
+    }
+
+    writeSrcFile(`app/Controllers/${className}.js`, content);
+}
+
+function createSeeder(rawName) {
+    const entity = normalizeEntityName(rawName);
+    const tableName = pluralizeSnake(toSnakeCase(entity));
+    const seederName = `${entity}Seeder`;
+
+    const content = `Seeder.register("${seederName}", {
+    run: function () {
+        const records = [
+            // { name: "Sample Record" }
+        ];
+
+        const res = ${entity}.bulkCreate(records);
+        if (!res || !res.status) {
+            throw new Error("Failed to seed ${tableName}: " + (res ? res.message : "Unknown error"));
+        }
+
+        return { table: "${tableName}", count: res.count };
+    }
+});
+`;
+    writeSrcFile(`database/seeders/${entity}Seeder.js`, content);
+}
+
+function createView(rawName) {
+    const cleanRel = String(rawName || "")
+        .trim()
+        .replace(/^\/+|\/+$/g, "")
+        .replace(/\.gas\.js$/i, "")
+        .replace(/\./g, "/");
+
+    const viewTitle = toPascalCase(cleanRel.split("/").pop());
+    const content = `@extends('layouts.app')
+
+@section('title', '${viewTitle}')
+
+@section('content')
+    <h1>${viewTitle}</h1>
+@endsection
+`;
+    writeSrcFile(`resources/views/${cleanRel}.gas.js`, content);
+}
+
+function compileViews() {
+    const viewsRoot = path.join(SRC_DIR, "resources", "views");
+    const outFile = path.join(SRC_DIR, "core", "CompiledViews.js");
+    const lines = [
+        "// AUTO-GENERATED BY `gas push` / `gas view:compile` — DO NOT EDIT MANUALLY",
+        "(function () {",
+        '    var root = typeof globalThis !== "undefined" ? globalThis : this;',
+        "    function registerView(name, content) {",
+        '        if (typeof View !== "undefined" && View && typeof View.register === "function") {',
+        "            View.register(name, content);",
+        "        } else {",
+        "            root.__PENDING_COMPILED_VIEWS__ = root.__PENDING_COMPILED_VIEWS__ || [];",
+        "            root.__PENDING_COMPILED_VIEWS__.push({ name: name, content: content });",
+        "        }",
+        "    }",
+        ""
+    ];
+    let compiledCount = 0;
+
+    if (fs.existsSync(viewsRoot)) {
+        function walk(dir) {
+            const entries = fs.readdirSync(dir, { withFileTypes: true })
+                .sort((a, b) => a.name.localeCompare(b.name));
+
+            for (const entry of entries) {
+                const fullPath = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                    walk(fullPath);
+                } else if (entry.isFile() && /\.gas\.js$/i.test(entry.name)) {
+                    const rel = path.relative(viewsRoot, fullPath).replace(/\\/g, "/");
+                    const viewName = rel.replace(/\.gas\.js$/i, "").replace(/\//g, ".");
+                    const html = fs.readFileSync(fullPath, "utf8");
+                    lines.push(`    registerView(${JSON.stringify(viewName)}, ${JSON.stringify(html)});`);
+                    compiledCount++;
+                }
+            }
+        }
+        walk(viewsRoot);
+    }
+
+    lines.push("})();");
+    lines.push("");
+    fs.writeFileSync(outFile, lines.join("\n"), "utf8");
+    console.log(`✅ Compiled ${compiledCount} view(s) -> src/core/CompiledViews.js`);
+}
+
+function listRoutes() {
+    bootGasRuntime();
+
+    if (!global.Route || typeof global.Route.list !== "function") {
+        console.error("❌ Route.list() is not available. Add Route.list() to src/core/Router.js first.");
+        process.exit(1);
+    }
+
+    const filterQuery = (arg1 || "").trim().toLowerCase();
+    const methodFilter = (getFlagValue("--method") || "").trim().toUpperCase();
+
+    let routes = global.Route.list();
+
+    if (methodFilter) {
+        routes = routes.filter((item) =>
+            item.methods.toUpperCase().split("|").includes(methodFilter)
+        );
+    }
+
+    if (filterQuery) {
+        routes = routes.filter((item) =>
+            item.route.toLowerCase().includes(filterQuery) ||
+            item.handler.toLowerCase().includes(filterQuery) ||
+            item.action.toLowerCase().includes(filterQuery) ||
+            item.middleware.toLowerCase().includes(filterQuery)
+        );
+    }
+
+    if (routes.length === 0) {
+        console.log("No matching routes found.");
+        return;
+    }
+
+    const headers = {
+        methods: "METHOD",
+        route: "ROUTE",
+        action: "ACTION",
+        handler: "HANDLER",
+        middleware: "MIDDLEWARE",
+        sheet: "SHEET"
+    };
+
+    const colWidths = {
+        methods: Math.max(headers.methods.length, ...routes.map((r) => r.methods.length)),
+        route: Math.max(headers.route.length, ...routes.map((r) => r.route.length)),
+        action: Math.max(headers.action.length, ...routes.map((r) => r.action.length)),
+        handler: Math.max(headers.handler.length, ...routes.map((r) => r.handler.length)),
+        middleware: Math.max(headers.middleware.length, ...routes.map((r) => r.middleware.length)),
+        sheet: Math.max(headers.sheet.length, ...routes.map((r) => r.sheet.length))
+    };
+
+    const pad = (val, width) => String(val).padEnd(width, " ");
+    const separator = [
+        "-".repeat(colWidths.methods),
+        "-".repeat(colWidths.route),
+        "-".repeat(colWidths.action),
+        "-".repeat(colWidths.handler),
+        "-".repeat(colWidths.middleware),
+        "-".repeat(colWidths.sheet)
+    ].join("-+-");
+
+    const formatRow = (row) => [
+        pad(row.methods, colWidths.methods),
+        pad(row.route, colWidths.route),
+        pad(row.action, colWidths.action),
+        pad(row.handler, colWidths.handler),
+        pad(row.middleware, colWidths.middleware),
+        pad(row.sheet, colWidths.sheet)
+    ].join(" | ");
+
+    console.log("");
+    console.log(formatRow(headers));
+    console.log(separator);
+    routes.forEach((row) => console.log(formatRow(row)));
+    console.log(`\nTotal routes: ${routes.length}\n`);
+}
+
+function listAllFilesInGitTree(ref) {
+    const res = spawnSync("git", ["ls-tree", "-r", "--name-only", ref], {
+        cwd: ROOT_DIR,
+        encoding: "utf8"
+    });
+    if (res.status !== 0) return [];
+    return String(res.stdout || "")
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+}
+
+function listLocalFilesRecursive(relDir) {
+    const absDir = path.join(ROOT_DIR, relDir);
+    if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) return [];
+    const results = [];
+
+    function walk(dir) {
+        const entries = fs.readdirSync(dir, { withFileTypes: true });
+        for (const entry of entries) {
+            const fullPath = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                walk(fullPath);
+            } else if (entry.isFile()) {
+                results.push(path.relative(ROOT_DIR, fullPath).replace(/\\/g, "/"));
+            }
+        }
+    }
+
+    walk(absDir);
+    return results;
+}
+
+function checkoutFilesFromRef(ref, fileList) {
+    const chunkSize = 50;
+    for (let i = 0; i < fileList.length; i += chunkSize) {
+        const batch = fileList.slice(i, i + chunkSize);
+        const res = spawnSync("git", ["checkout", ref, "--", ...batch], {
+            cwd: ROOT_DIR,
+            stdio: "inherit"
+        });
+        if (res.status !== 0) {
+            process.exit(res.status || 1);
+        }
+    }
+    if (process.platform !== "win32" && fileList.includes("gas")) {
+        try {
+            fs.chmodSync(path.join(ROOT_DIR, "gas"), 0o755);
+        } catch (_) { }
+    }
+}
+
+function readGitTextFile(ref, relPath) {
+    const res = spawnSync("git", ["show", `${ref}:${relPath}`], {
+        cwd: ROOT_DIR,
+        encoding: "utf8"
+    });
+    if (res.status !== 0) return null;
+    return String(res.stdout || "");
+}
+
+function readGitJsonFile(ref, relPath) {
+    const raw = readGitTextFile(ref, relPath);
+    if (!raw) return null;
+    try {
+        return JSON.parse(raw);
+    } catch (_) {
+        return null;
+    }
+}
+
+function gitRefExists(ref) {
+    const res = spawnSync("git", ["rev-parse", "--verify", "--quiet", ref], {
+        cwd: ROOT_DIR,
+        encoding: "utf8"
+    });
+    return res.status === 0;
+}
+
+function gitPathExistsInHead(relPath) {
+    const res = spawnSync("git", ["cat-file", "-e", `HEAD:${relPath}`], {
+        cwd: ROOT_DIR,
+        stdio: "ignore"
+    });
+    return res.status === 0;
+}
+
+function gitIsIgnored(relPath) {
+    const res = spawnSync("git", ["check-ignore", "-q", relPath], {
+        cwd: ROOT_DIR,
+        stdio: "ignore"
+    });
+    return res.status === 0;
+}
+
+function resolveRemoteSourceRef(remoteName, branchOrTag, repoUrl, skipFetch = false) {
+    const remotesRaw = execSync("git remote", { cwd: ROOT_DIR, encoding: "utf8" });
+    const remotes = remotesRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+
+    if (!remotes.includes(remoteName)) {
+        console.log(`➕ Adding remote '${remoteName}' -> ${repoUrl}`);
+        const addRes = spawnSync("git", ["remote", "add", remoteName, repoUrl], {
+            cwd: ROOT_DIR,
+            stdio: "inherit"
+        });
+        if (addRes.status !== 0) process.exit(addRes.status || 1);
+    } else if (getFlagValue("--repo")) {
+        const setRes = spawnSync("git", ["remote", "set-url", remoteName, repoUrl], {
+            cwd: ROOT_DIR,
+            stdio: "inherit"
+        });
+        if (setRes.status !== 0) process.exit(setRes.status || 1);
+    }
+
+    let targetBranch = branchOrTag;
+    if (!targetBranch) {
+        if (!skipFetch) {
+            const headProbe = spawnSync("git", ["ls-remote", "--symref", remoteName, "HEAD"], {
+                cwd: ROOT_DIR,
+                stdio: "pipe",
+                encoding: "utf8"
+            });
+            if (headProbe.status !== 0) {
+                const errDetail = String(headProbe.stderr || headProbe.stdout || "").trim();
+                console.error(`❌ Failed to connect to remote '${remoteName}' (${repoUrl}).`);
+                if (errDetail) console.error(errDetail);
+                process.exit(1);
+            }
+
+            const probeOut = String(headProbe.stdout || "").trim();
+            if (!probeOut) {
+                console.error(`❌ Remote '${remoteName}' (${repoUrl}) is empty (no commits or branches found).`);
+                process.exit(1);
+            }
+            const symrefMatch = probeOut.match(/^ref:\s+refs\/heads\/([^\s]+)\s+HEAD$/m);
+            targetBranch = symrefMatch ? symrefMatch[1] : "main";
+        } else {
+            const refsProbe = spawnSync(
+                "git",
+                ["for-each-ref", "--sort=-committerdate", "--format=%(refname)", `refs/remotes/${remoteName}`],
+                { cwd: ROOT_DIR, stdio: "pipe", encoding: "utf8" }
+            );
+            const firstRef = String(refsProbe.stdout || "").split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+            const prefix = `refs/remotes/${remoteName}/`;
+            targetBranch = firstRef && firstRef.startsWith(prefix) ? firstRef.slice(prefix.length) : "main";
+        }
+    }
+
+    const remoteBranchRef = `refs/remotes/${remoteName}/${targetBranch}`;
+    const remoteTagRef = `refs/remotes/${remoteName}/tags/${targetBranch}`;
+
+    if (!skipFetch) {
+        console.log(`🔄 Fetching '${targetBranch}' from ${remoteName}...`);
+        const branchFetch = spawnSync(
+            "git",
+            ["fetch", "--no-tags", remoteName, `+refs/heads/${targetBranch}:${remoteBranchRef}`],
+            { cwd: ROOT_DIR, stdio: "pipe", encoding: "utf8" }
+        );
+
+        if (branchFetch.status === 0) {
+            return { sourceRef: `${remoteName}/${targetBranch}`, resolvedBranch: targetBranch };
+        }
+
+        const tagFetch = spawnSync(
+            "git",
+            ["fetch", "--no-tags", remoteName, `+refs/tags/${targetBranch}:${remoteTagRef}`],
+            { cwd: ROOT_DIR, stdio: "pipe", encoding: "utf8" }
+        );
+
+        if (tagFetch.status === 0) {
+            return { sourceRef: remoteTagRef, resolvedBranch: targetBranch };
+        }
+
+        const fetchErr = String(branchFetch.stderr || tagFetch.stderr || "").trim();
+        if (fetchErr && !fetchErr.includes("couldn't find remote ref")) {
+            console.error(`❌ Git fetch failed for '${remoteName}' (${repoUrl}):\n${fetchErr}`);
+        } else {
+            console.error(`❌ Branch or tag '${targetBranch}' not found on remote '${remoteName}' (${repoUrl}).`);
+        }
+        process.exit(1);
+    }
+
+    if (gitRefExists(remoteBranchRef)) {
+        return { sourceRef: `${remoteName}/${targetBranch}`, resolvedBranch: targetBranch };
+    }
+    if (gitRefExists(remoteTagRef)) {
+        return { sourceRef: remoteTagRef, resolvedBranch: targetBranch };
+    }
+    return { sourceRef: `${remoteName}/${targetBranch}`, resolvedBranch: targetBranch };
+}
+
+function restorePathsToHead(paths) {
+    const uniquePaths = Array.from(new Set(paths)).filter(Boolean);
+    if (uniquePaths.length === 0) return;
+
+    const existingInHead = [];
+    const newFromUpstream = [];
+
+    for (const relPath of uniquePaths) {
+        if (gitPathExistsInHead(relPath)) {
+            existingInHead.push(relPath);
+        } else {
+            newFromUpstream.push(relPath);
+        }
+    }
+
+    const chunkSize = 50;
+    for (let i = 0; i < existingInHead.length; i += chunkSize) {
+        const batch = existingInHead.slice(i, i + chunkSize);
+        spawnSync("git", ["checkout", "HEAD", "--", ...batch], {
+            cwd: ROOT_DIR,
+            stdio: "ignore"
+        });
+    }
+
+    for (let i = 0; i < newFromUpstream.length; i += chunkSize) {
+        const batch = newFromUpstream.slice(i, i + chunkSize);
+        spawnSync("git", ["rm", "-f", "--ignore-unmatch", ...batch], {
+            cwd: ROOT_DIR,
+            stdio: "ignore"
+        });
+    }
+}
+
+function mergeIgnoreFileFromRef(ref, relPath) {
+    const remoteContent = readGitTextFile(ref, relPath);
+    if (remoteContent === null) return;
+
+    const targetPath = path.join(ROOT_DIR, relPath);
+    if (!fs.existsSync(targetPath)) {
+        fs.writeFileSync(targetPath, remoteContent, "utf8");
+        console.log(`➕ Created ${relPath} from ${ref}.`);
+        return;
+    }
+
+    const localContent = fs.readFileSync(targetPath, "utf8");
+    const existingRules = new Set(
+        localContent
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((line) => line && !line.startsWith("#"))
+    );
+
+    const newRules = remoteContent
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith("#") && !existingRules.has(line));
+
+    if (newRules.length === 0) return;
+
+    const normalizedLocal = localContent.replace(/\s*$/, "");
+    const updatedContent = `${normalizedLocal}\n${newRules.join("\n")}\n`;
+    fs.writeFileSync(targetPath, updatedContent, "utf8");
+    console.log(`🔄 Merged ${newRules.length} new rule(s) into ${relPath}: ${newRules.join(", ")}`);
+}
+
+function preserveCodeGeneratorTarget(previousSource) {
+    if (!previousSource) return;
+    const targetPath = path.join(SRC_DIR, "tools", "CodeGenerator.js");
+    if (!fs.existsSync(targetPath)) return;
+
+    const prevMatch = previousSource.match(/var\s+GENERATOR_TARGET\s*=\s*\{[\s\S]*?\n\};/);
+    if (!prevMatch) return;
+
+    const currentSource = fs.readFileSync(targetPath, "utf8");
+    if (!/var\s+GENERATOR_TARGET\s*=\s*\{[\s\S]*?\n\};/.test(currentSource)) return;
+
+    const updatedSource = currentSource.replace(/var\s+GENERATOR_TARGET\s*=\s*\{[\s\S]*?\n\};/, prevMatch[0]);
+    if (updatedSource !== currentSource) {
+        fs.writeFileSync(targetPath, updatedSource, "utf8");
+    }
+}
+
+function syncClaspConfigAfterUpdate() {
+    if (!fs.existsSync(CLASP_FILE)) return;
+    try {
+        const cfg = JSON.parse(fs.readFileSync(CLASP_FILE, "utf8"));
+        let changed = false;
+
+        const existingOrder = Array.isArray(cfg.filePushOrder) ? cfg.filePushOrder : [];
+        const filteredExisting = existingOrder.filter((item) => !LEGACY_CORE_FILES.has(item));
+        const mergedOrder = Array.from(new Set([...DEFAULT_FILE_PUSH_ORDER, ...filteredExisting]));
+        if (JSON.stringify(existingOrder) !== JSON.stringify(mergedOrder)) {
+            cfg.filePushOrder = mergedOrder;
+            changed = true;
+        }
+
+        const defaults = {
+            rootDir: "./src",
+            scriptExtensions: [".js", ".gs"],
+            htmlExtensions: [".html"],
+            jsonExtensions: [".json"],
+            skipSubdirectories: false
+        };
+
+        for (const [key, defaultVal] of Object.entries(defaults)) {
+            if (cfg[key] === undefined) {
+                cfg[key] = defaultVal;
+                changed = true;
+            }
+        }
+
+        if (changed) {
+            writeClaspConfig(cfg);
+            console.log("🔄 Merged configuration & 'filePushOrder' in .clasp.json.");
+        }
+    } catch (err) {
+        console.warn(`⚠️  Could not merge .clasp.json: ${err.message}`);
+    }
+}
+
+function syncPackageJsonFromRef(ref) {
+    const remotePkg = readGitJsonFile(ref, "package.json");
+    const localPkgPath = path.join(ROOT_DIR, "package.json");
+
+    if (!remotePkg || !fs.existsSync(localPkgPath)) {
+        return { remotePkg, needsNpmInstall: false };
+    }
+
+    let needsNpmInstall = false;
+
+    try {
+        const localPkg = JSON.parse(fs.readFileSync(localPkgPath, "utf8"));
+        const headPkg = readGitJsonFile("HEAD", "package.json") || {};
+        const changes = [];
+        const depChanges = [];
+
+        if (remotePkg.version && localPkg.version !== remotePkg.version) {
+            const prevVersion = localPkg.version || "(none)";
+            localPkg.version = remotePkg.version;
+            changes.push(`version: ${prevVersion} -> ${remotePkg.version}`);
+
+            const localLockPath = path.join(ROOT_DIR, "package-lock.json");
+            if (fs.existsSync(localLockPath)) {
+                try {
+                    const localLock = JSON.parse(fs.readFileSync(localLockPath, "utf8"));
+                    let lockChanged = false;
+
+                    if (localLock.version !== remotePkg.version) {
+                        localLock.version = remotePkg.version;
+                        lockChanged = true;
+                    }
+                    if (localLock.packages && localLock.packages[""] && localLock.packages[""].version !== remotePkg.version) {
+                        localLock.packages[""].version = remotePkg.version;
+                        lockChanged = true;
+                    }
+
+                    if (lockChanged) {
+                        fs.writeFileSync(localLockPath, JSON.stringify(localLock, null, 2) + "\n", "utf8");
+                        changes.push(`package-lock.json version -> ${remotePkg.version}`);
+                    }
+                } catch (_) { }
+            }
+        }
+
+        if (remotePkg.scripts && typeof remotePkg.scripts === "object") {
+            if (!localPkg.scripts || typeof localPkg.scripts !== "object") {
+                localPkg.scripts = {};
+            }
+            const headScripts = (headPkg.scripts && typeof headPkg.scripts === "object") ? headPkg.scripts : {};
+
+            for (const [key, remoteVal] of Object.entries(remotePkg.scripts)) {
+                const localVal = localPkg.scripts[key];
+                const headVal = headScripts[key];
+
+                if (localVal === undefined) {
+                    localPkg.scripts[key] = remoteVal;
+                    changes.push(`scripts.${key} (added)`);
+                } else if (localVal !== remoteVal && (headVal === undefined || localVal === headVal)) {
+                    localPkg.scripts[key] = remoteVal;
+                    changes.push(`scripts.${key} (updated)`);
+                } else if (
+                    key === "postinstall" &&
+                    typeof localVal === "string" &&
+                    typeof remoteVal === "string" &&
+                    !localVal.includes(remoteVal)
+                ) {
+                    localPkg.scripts[key] = `${localVal} && ${remoteVal}`;
+                    changes.push(`scripts.${key} (appended)`);
+                }
+            }
+        }
+
+        if (remotePkg.bin && typeof remotePkg.bin === "object") {
+            if (!localPkg.bin || typeof localPkg.bin !== "object") {
+                localPkg.bin = {};
+            }
+            const headBin = (headPkg.bin && typeof headPkg.bin === "object") ? headPkg.bin : {};
+
+            for (const [key, remoteVal] of Object.entries(remotePkg.bin)) {
+                const localVal = localPkg.bin[key];
+                const headVal = headBin[key];
+
+                if (localVal === undefined) {
+                    localPkg.bin[key] = remoteVal;
+                    changes.push(`bin.${key} (added)`);
+                } else if (localVal !== remoteVal && (headVal === undefined || localVal === headVal)) {
+                    localPkg.bin[key] = remoteVal;
+                    changes.push(`bin.${key} (updated)`);
+                }
+            }
+        }
+
+        for (const section of ["dependencies", "devDependencies"]) {
+            const remoteDeps = (remotePkg[section] && typeof remotePkg[section] === "object")
+                ? remotePkg[section]
+                : null;
+            if (!remoteDeps) continue;
+
+            if (!localPkg[section] || typeof localPkg[section] !== "object") {
+                localPkg[section] = {};
+            }
+            const headDeps = (headPkg[section] && typeof headPkg[section] === "object")
+                ? headPkg[section]
+                : {};
+
+            for (const [pkgName, remoteVer] of Object.entries(remoteDeps)) {
+                const localVer = localPkg[section][pkgName];
+                const headVer = headDeps[pkgName];
+                const changedInFramework = remoteVer !== headVer;
+
+                if (!changedInFramework) continue;
+
+                if (localVer === undefined) {
+                    localPkg[section][pkgName] = remoteVer;
+                    depChanges.push(`${pkgName}: (none) -> ${remoteVer}`);
+                    needsNpmInstall = true;
+                } else if (localVer !== remoteVer && (headVer === undefined || localVer === headVer)) {
+                    localPkg[section][pkgName] = remoteVer;
+                    depChanges.push(`${pkgName}: ${localVer} -> ${remoteVer}`);
+                    needsNpmInstall = true;
+                }
+            }
+        }
+
+        if (changes.length > 0 || depChanges.length > 0) {
+            fs.writeFileSync(localPkgPath, JSON.stringify(localPkg, null, 2) + "\n", "utf8");
+        }
+
+        if (changes.length > 0) {
+            console.log(`🔄 Merged package.json: ${changes.join(", ")}`);
+        }
+
+        if (depChanges.length > 0) {
+            console.log("📦 Framework dependency updates applied (user packages preserved):");
+            depChanges.forEach((item) => console.log(`   - ${item}`));
+        }
+    } catch (err) {
+        console.warn(`⚠️  Could not smart-merge package.json: ${err.message}`);
+    }
+
+    return { remotePkg, needsNpmInstall };
+}
+
+function getMergeBaseRef(sourceRef) {
+    const res = spawnSync("git", ["merge-base", "HEAD", sourceRef], {
+        cwd: ROOT_DIR,
+        encoding: "utf8"
+    });
+    if (res.status !== 0) return null;
+    return String(res.stdout || "").trim() || null;
+}
+
+function isPlainObject(val) {
+    return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
+function deepEqualJson(a, b) {
+    if (a === b) return true;
+    if (Array.isArray(a) && Array.isArray(b)) {
+        if (a.length !== b.length) return false;
+        return a.every((item, idx) => deepEqualJson(item, b[idx]));
+    }
+    if (isPlainObject(a) && isPlainObject(b)) {
+        const keysA = Object.keys(a);
+        const keysB = Object.keys(b);
+        if (keysA.length !== keysB.length) return false;
+        return keysA.every((k) => Object.prototype.hasOwnProperty.call(b, k) && deepEqualJson(a[k], b[k]));
+    }
+    return false;
+}
+
+function mergeStringArrayThreeWay(baseArr, localArr, upstreamArr, hasCommonBase) {
+    const base = Array.isArray(baseArr) ? baseArr : [];
+    const local = Array.isArray(localArr) ? localArr : [];
+    const upstream = Array.isArray(upstreamArr) ? upstreamArr : [];
+
+    const baseSet = new Set(base);
+    const localSet = new Set(local);
+
+    if (hasCommonBase) {
+        const result = upstream.filter((item) => !(baseSet.has(item) && !localSet.has(item)));
+        const resultSet = new Set(result);
+        for (const item of local) {
+            if (!baseSet.has(item) && !resultSet.has(item)) {
+                result.push(item);
+                resultSet.add(item);
+            }
+        }
+        return result;
+    }
+
+    const removedUncommitted = new Set(base.filter((item) => !localSet.has(item)));
+    const merged = [];
+    const seen = new Set();
+
+    for (const item of [...upstream, ...local]) {
+        if (removedUncommitted.has(item) || seen.has(item)) continue;
+        seen.add(item);
+        merged.push(item);
+    }
+    return merged;
+}
+
+function mergeObjectArrayByKey(baseArr, localArr, upstreamArr, keyCandidates, hasCommonBase) {
+    const base = Array.isArray(baseArr) ? baseArr : [];
+    const local = Array.isArray(localArr) ? localArr : [];
+    const upstream = Array.isArray(upstreamArr) ? upstreamArr : [];
+
+    const getKey = (obj) => {
+        if (!isPlainObject(obj)) return null;
+        for (const k of keyCandidates) {
+            if (obj[k] !== undefined && obj[k] !== null) return `${k}:${obj[k]}`;
+        }
+        return null;
+    };
+
+    const toMap = (arr) => {
+        const map = new Map();
+        arr.forEach((item, i) => map.set(getKey(item) || `__idx_${i}`, item));
+        return map;
+    };
+
+    const baseMap = toMap(base);
+    const localMap = toMap(local);
+    const upstreamMap = toMap(upstream);
+
+    const allKeys = new Set([...upstreamMap.keys(), ...localMap.keys()]);
+    const result = [];
+
+    for (const key of allKeys) {
+        const hasBase = baseMap.has(key);
+        const hasLocal = localMap.has(key);
+        const hasUp = upstreamMap.has(key);
+
+        if (hasCommonBase && hasBase && !hasLocal) continue;
+        if (!hasCommonBase && hasBase && !hasLocal && hasUp) continue;
+
+        if (hasLocal && hasUp) {
+            result.push(
+                threeWayMergeJson(baseMap.get(key), localMap.get(key), upstreamMap.get(key), key, hasCommonBase)
+            );
+        } else if (hasLocal) {
+            result.push(localMap.get(key));
+        } else {
+            result.push(upstreamMap.get(key));
+        }
+    }
+    return result;
+}
+
+function threeWayMergeJson(base, local, upstream, fieldName = "", hasCommonBase = true) {
+    if (deepEqualJson(local, upstream)) return local;
+
+    if (Array.isArray(local) || Array.isArray(upstream)) {
+        const sample = (Array.isArray(local) && local[0]) || (Array.isArray(upstream) && upstream[0]);
+        if (typeof sample === "string" || fieldName === "oauthScopes" || fieldName === "urlFetchWhitelist") {
+            return mergeStringArrayThreeWay(base, local, upstream, hasCommonBase);
+        }
+        if (isPlainObject(sample)) {
+            return mergeObjectArrayByKey(
+                base,
+                local,
+                upstream,
+                ["libraryId", "serviceId", "userSymbol", "name"],
+                hasCommonBase
+            );
+        }
+        return local !== undefined ? local : upstream;
+    }
+
+    if (isPlainObject(local) && isPlainObject(upstream)) {
+        const baseObj = isPlainObject(base) ? base : {};
+        const keys = new Set([...Object.keys(baseObj), ...Object.keys(local), ...Object.keys(upstream)]);
+        const merged = {};
+
+        for (const key of keys) {
+            const inBase = Object.prototype.hasOwnProperty.call(baseObj, key);
+            const inLocal = Object.prototype.hasOwnProperty.call(local, key);
+            const inUp = Object.prototype.hasOwnProperty.call(upstream, key);
+
+            if (inLocal && inUp) {
+                merged[key] = threeWayMergeJson(baseObj[key], local[key], upstream[key], key, hasCommonBase);
+            } else if (inLocal && !inUp) {
+                if (hasCommonBase && inBase && deepEqualJson(local[key], baseObj[key])) continue;
+                merged[key] = local[key];
+            } else if (!inLocal && inUp) {
+                if (hasCommonBase && inBase && deepEqualJson(upstream[key], baseObj[key])) continue;
+                merged[key] = upstream[key];
+            }
+        }
+        return merged;
+    }
+
+    if (hasCommonBase) {
+        if (deepEqualJson(local, base)) return upstream;
+        if (deepEqualJson(upstream, base)) return local;
+        console.log(`ℹ️  [manifest] Conflict on "${fieldName}": keeping local (${JSON.stringify(local)}) over upstream (${JSON.stringify(upstream)}).`);
+        return local;
+    }
+
+    if (base !== undefined && !deepEqualJson(local, base)) return local;
+    return local !== undefined ? local : upstream;
+}
+
+function mergeAppsScriptManifestFromRef(sourceRef) {
+    const manifestRelPath = "src/appsscript.json";
+    const manifestFullPath = path.join(SRC_DIR, "appsscript.json");
+
+    const upstreamManifest = readGitJsonFile(sourceRef, manifestRelPath);
+    if (!upstreamManifest) return false;
+
+    if (!fs.existsSync(manifestFullPath)) {
+        fs.mkdirSync(path.dirname(manifestFullPath), { recursive: true });
+        fs.writeFileSync(manifestFullPath, JSON.stringify(upstreamManifest, null, 2) + "\n", "utf8");
+        console.log("➕ Created src/appsscript.json from upstream.");
+        return true;
+    }
+
+    let localManifest;
+    try {
+        localManifest = JSON.parse(fs.readFileSync(manifestFullPath, "utf8"));
+    } catch (err) {
+        console.warn(`⚠️  Could not parse local src/appsscript.json (${err.message}), skipping smart-merge.`);
+        return false;
+    }
+
+    const mergeBaseRef = getMergeBaseRef(sourceRef);
+    const hasCommonBase = Boolean(mergeBaseRef);
+    const baseManifest = hasCommonBase
+        ? readGitJsonFile(mergeBaseRef, manifestRelPath)
+        : (gitRefExists("HEAD") ? readGitJsonFile("HEAD", manifestRelPath) : null);
+
+    const mergedManifest = threeWayMergeJson(
+        baseManifest || {},
+        localManifest,
+        upstreamManifest,
+        "root",
+        hasCommonBase
+    );
+
+    const beforeStr = JSON.stringify(localManifest, null, 2) + "\n";
+    const afterStr = JSON.stringify(mergedManifest, null, 2) + "\n";
+
+    if (beforeStr !== afterStr) {
+        fs.writeFileSync(manifestFullPath, afterStr, "utf8");
+        console.log(`🔄 Smart-merged src/appsscript.json (${hasCommonBase ? "3-way via merge-base" : "3-way HEAD/local/upstream"}).`);
+    }
+
+    return true;
+}
+
+function updateFrameworkFromRemote() {
+    const gitCheck = spawnSync("git", ["rev-parse", "--is-inside-work-tree"], {
+        cwd: ROOT_DIR,
+        encoding: "utf8"
+    });
+    if (gitCheck.status !== 0) {
+        console.error("❌ Current directory is not a Git repository. Run 'git init' first before running 'gas framework:update'.");
+        process.exit(1);
+    }
+
+    if (gitRefExists("MERGE_HEAD")) {
+        console.error("❌ A Git merge is already in progress. Resolve or run 'git merge --abort' before running 'gas framework:update'.");
+        process.exit(1);
+    }
+
+    const remoteName = getFlagValue("--remote") || "framework";
+    const explicitBranch = getFlagValue("--branch");
+    const repoUrl = getFlagValue("--repo") || "https://github.com/aqshalzuhdi/asal-gas.git";
+    const dryRun = flags.includes("--dry-run");
+    const autoCommit = flags.includes("--commit");
+    const isReexec = flags.includes("--reexec");
+
+    const userOwnedPrefixes = [
+        "src/app/",
+        "src/routes/",
+        "src/resources/",
+        "src/database/",
+        "local/storage/",
+        ".github/",
+        ".vscode/"
+    ];
+
+    const userOwnedFiles = new Set([
+        ".env",
+        ".clasp.json",
+        "creds.json",
+        ".clasprc.json",
+        "README.md",
+        "package.json",
+        "package-lock.json",
+        "src/appsscript.json"
+    ]);
+
+    const mergeManagedFiles = new Set([
+        ".gitignore",
+        ".claspignore"
+    ]);
+
+    const managedFrameworkDirs = [
+        "src/config",
+        "src/core",
+        "src/middleware",
+        "src/tools",
+        "local/runtime",
+        "docs"
+    ];
+
+    const generatedCoreFiles = new Set([
+        "src/core/CompiledViews.js"
+    ]);
+
+    const { sourceRef, resolvedBranch: branch } = resolveRemoteSourceRef(
+        remoteName,
+        explicitBranch,
+        repoUrl,
+        isReexec
+    );
+    const allRemoteFiles = listAllFilesInGitTree(sourceRef);
+
+    if (allRemoteFiles.length === 0) {
+        console.error(`❌ No files found at ${sourceRef}.`);
+        process.exit(1);
+    }
+
+    const isProtectedPath = (relPath) => {
+        if (userOwnedFiles.has(relPath) || mergeManagedFiles.has(relPath)) return true;
+        return userOwnedPrefixes.some((prefix) => relPath.startsWith(prefix));
+    };
+
+    const filesToSync = allRemoteFiles.filter((relPath) => !isProtectedPath(relPath));
+
+    if (!isReexec) {
+        console.log("🛡️  Protected project paths (preserved from HEAD):");
+        [...userOwnedPrefixes, ...Array.from(userOwnedFiles)].forEach((p) => console.log(`   - ${p}`));
+        console.log("🔀 Smart-merged files:");
+        console.log("   - .gitignore, .claspignore (append missing rules)");
+        console.log("   - .clasp.json (merge filePushOrder & defaults)");
+        console.log("   - src/appsscript.json (3-way JSON merge preserving custom oauthScopes & settings)");
+        console.log("   - package.json & package-lock.json (smart-merge version, scripts, bin & framework deps)");
+        console.log(`📦 Discovered ${filesToSync.length} framework file(s) from ${sourceRef}.`);
+    }
+
+    if (dryRun) {
+        filesToSync.forEach((f) => console.log(`   - ${f}`));
+        console.log("\nℹ️  Dry run completed. No files were modified.");
+        return;
+    }
+
+    if (!isReexec) {
+        const statusRes = spawnSync("git", ["status", "--porcelain"], {
+            cwd: ROOT_DIR,
+            encoding: "utf8"
+        });
+        const dirtyEntries = String(statusRes.stdout || "")
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+        if (dirtyEntries.length > 0) {
+            console.error("❌ Uncommitted changes detected in working tree. Commit or stash your changes before running 'gas framework:update':");
+            dirtyEntries.slice(0, 10).forEach((line) => console.error(`   ${line}`));
+            if (dirtyEntries.length > 10) {
+                console.error(`   ...and ${dirtyEntries.length - 10} more file(s).`);
+            }
+            process.exit(1);
+        }
+    }
+
+    const hasHeadCommit = gitRefExists("HEAD");
+    const bootstrapFiles = filesToSync.filter(
+        (f) => f === "gas" || f === "gas.cmd" || f.startsWith("local/runtime/")
+    );
+
+    if (!isReexec && bootstrapFiles.length > 0) {
+        checkoutFilesFromRef(sourceRef, bootstrapFiles);
+        const forwardedArgs = rawArgs.filter((a) => a !== "--reexec");
+        if (!explicitBranch && branch) {
+            forwardedArgs.push("--branch", branch);
+        }
+        const reexecRes = spawnSync(
+            process.execPath,
+            [__filename, "framework:update", "--reexec", ...forwardedArgs],
+            { cwd: ROOT_DIR, stdio: "inherit" }
+        );
+        process.exit(reexecRes.status || 0);
+    }
+
+    const prevCodeGenSource = hasHeadCommit
+        ? readGitTextFile("HEAD", "src/tools/CodeGenerator.js")
+        : (fs.existsSync(path.join(SRC_DIR, "tools", "CodeGenerator.js"))
+            ? fs.readFileSync(path.join(SRC_DIR, "tools", "CodeGenerator.js"), "utf8")
+            : null);
+
+    let gitMergeRecorded = false;
+
+    if (hasHeadCommit) {
+        if (bootstrapFiles.length > 0) {
+            restorePathsToHead(bootstrapFiles);
+        }
+
+        const mergeRes = spawnSync(
+            "git",
+            ["merge", "--no-commit", "--no-ff", "--allow-unrelated-histories", "-X", "theirs", sourceRef],
+            { cwd: ROOT_DIR, encoding: "utf8" }
+        );
+
+        if (gitRefExists("MERGE_HEAD")) {
+            gitMergeRecorded = true;
+
+            const unmergedRes = spawnSync("git", ["diff", "--name-only", "--diff-filter=U"], {
+                cwd: ROOT_DIR,
+                encoding: "utf8"
+            });
+            const unmergedFiles = String(unmergedRes.stdout || "")
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+
+            for (const file of unmergedFiles) {
+                if (isProtectedPath(file)) {
+                    restorePathsToHead([file]);
+                } else {
+                    spawnSync("git", ["checkout", "--theirs", "--", file], { cwd: ROOT_DIR, stdio: "ignore" });
+                    spawnSync("git", ["add", "--", file], { cwd: ROOT_DIR, stdio: "ignore" });
+                }
+            }
+
+            const stagedRes = spawnSync("git", ["diff", "--cached", "--name-only"], {
+                cwd: ROOT_DIR,
+                encoding: "utf8"
+            });
+            const stagedFiles = String(stagedRes.stdout || "")
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+
+            const protectedToRestore = stagedFiles.filter((f) => isProtectedPath(f));
+            restorePathsToHead(protectedToRestore);
+        } else if (mergeRes.status !== 0) {
+            console.warn("⚠️  Git merge could not be initiated. Falling back to file checkout...");
+        }
+    } else {
+        console.warn("⚠️  No initial Git commit (HEAD) found. Syncing files without Git merge history.");
+    }
+
+    const remoteFileSet = new Set(allRemoteFiles);
+    for (const dirTarget of managedFrameworkDirs) {
+        const localFiles = listLocalFilesRecursive(dirTarget);
+        for (const localFile of localFiles) {
+            if (generatedCoreFiles.has(localFile)) continue;
+            if (!remoteFileSet.has(localFile)) {
+                fs.rmSync(path.join(ROOT_DIR, localFile), { force: true });
+                if (gitMergeRecorded) {
+                    spawnSync("git", ["rm", "-f", "--ignore-unmatch", localFile], { cwd: ROOT_DIR, stdio: "ignore" });
+                }
+                console.log(`🗑️  Removed obsolete file: ${localFile}`);
+            }
+        }
+    }
+
+    checkoutFilesFromRef(sourceRef, filesToSync);
+    preserveCodeGeneratorTarget(prevCodeGenSource);
+
+    for (const ignoreFile of mergeManagedFiles) {
+        mergeIgnoreFileFromRef(sourceRef, ignoreFile);
+    }
+
+    const webRouteFile = path.join(SRC_DIR, "routes", "web.js");
+    if (!fs.existsSync(webRouteFile)) {
+        writeSrcFile(
+            "routes/web.js",
+            `function registerWebRoutes() {\n    Route.get("/", "HomeController@index");\n}\n`
+        );
+    }
+
+    syncClaspConfigAfterUpdate();
+    mergeAppsScriptManifestFromRef(sourceRef);
+    if (ensureManifestScopes()) {
+        console.log("🔄 Updated OAuth scopes & executionApi in src/appsscript.json.");
+    }
+    compileViews();
+
+    const { remotePkg, needsNpmInstall } = syncPackageJsonFromRef(sourceRef);
+    const localPkgPath = path.join(ROOT_DIR, "package.json");
+    const localPkg = fs.existsSync(localPkgPath)
+        ? JSON.parse(fs.readFileSync(localPkgPath, "utf8"))
+        : {};
+
+    if (needsNpmInstall) {
+        console.log("📥 Running 'npm install' for updated framework dependencies...");
+        const installRes = spawnBinSync("npm", ["install", "--no-audit", "--no-fund"], {
+            stdio: "inherit"
+        });
+        if (installRes.status !== 0) {
+            console.warn("⚠️  'npm install' exited with a non-zero status. Run 'npm install' manually if needed.");
+        }
+    }
+
+    if (gitMergeRecorded) {
+        const stageTargets = [
+            ...filesToSync,
+            ...Array.from(mergeManagedFiles),
+            "src/appsscript.json",
+            "package.json",
+            "package-lock.json"
+        ].filter((f) => fs.existsSync(path.join(ROOT_DIR, f)) && !gitIsIgnored(f));
+
+        const chunkSize = 50;
+        for (let i = 0; i < stageTargets.length; i += chunkSize) {
+            spawnSync("git", ["add", "--", ...stageTargets.slice(i, i + chunkSize)], {
+                cwd: ROOT_DIR,
+                stdio: "ignore"
+            });
+        }
+    }
+
+    const versionLabel = remotePkg?.version ? ` (v${remotePkg.version})` : "";
+    console.log(`\n✅ Framework files updated to latest version${versionLabel}.`);
+
+    if (remotePkg) {
+        const remoteDeps = Object.assign({}, remotePkg.dependencies, remotePkg.devDependencies);
+        const localDeps = Object.assign({}, localPkg.dependencies, localPkg.devDependencies);
+        const userOverrides = Object.entries(remoteDeps).filter(
+            ([pkg, ver]) => localDeps[pkg] && localDeps[pkg] !== ver
+        );
+
+        if (userOverrides.length > 0) {
+            console.log("ℹ️  Local dependency versions differ from framework defaults (kept as-is):");
+            userOverrides.forEach(([pkg, ver]) => {
+                console.log(`   - ${pkg}: local=${localDeps[pkg]} (framework=${ver})`);
+            });
+        }
+    }
+
+    const originUrlRes = spawnSync("git", ["remote", "get-url", "origin"], {
+        cwd: ROOT_DIR,
+        encoding: "utf8"
+    });
+    const originUrl = String(originUrlRes.stdout || "").trim();
+    if (originUrl.includes("aqshalzuhdi/asal-gas")) {
+        console.log("ℹ️  Note: 'origin' still points to asal-gas. Point 'origin' to your own GitHub repo before pushing:");
+        console.log("   git remote set-url origin https://github.com/<username>/<your-repo>.git");
+    }
+
+    if (gitMergeRecorded) {
+        const commitMsg = `chore(framework): merge Asal-GAS ${remotePkg?.version ? `v${remotePkg.version}` : branch} from ${sourceRef}`;
+        if (autoCommit) {
+            const commitRes = spawnSync("git", ["commit", "-m", commitMsg], {
+                cwd: ROOT_DIR,
+                stdio: "inherit"
+            });
+            if (commitRes.status === 0) {
+                console.log(`🔒 Recorded Git merge commit (${branch}) so future 'git pull' will not overwrite project files.`);
+            }
+        } else {
+            console.log("🔒 Git merge state staged (MERGE_HEAD active). Protected project files are preserved.");
+            console.log(`👉 Review 'git status' & 'git diff --cached', then run:\n   git commit -m "${commitMsg}"`);
+        }
+    } else {
+        console.log("👉 Review 'git status' & 'git diff', then commit your updated framework files.");
+    }
+}
+
+(async function main() {
+    switch (command) {
+        case "-h":
+        case "--h":
+        case "--help":
+        case "help":
+        case undefined:
+            printHelp();
+            break;
+
+        case "init":
+        case "clasp:create":
+            initGasProject(arg1);
+            break;
+
+        case "login":
+            runClaspArgs(["login"]);
+            break;
+
+        case "creds": {
+            const cfg = readClaspConfig();
+            const forceReauth = flags.includes("-f") || flags.includes("--force");
+            const ready = await setupRemoteCredentials(cfg, forceReauth);
+            if (!ready) process.exit(1);
+            break;
+        }
+
+        case "key:generate":
+            await generateAppKeyCommand();
+            break;
+
+        case "push":
+        case "clasp:push":
+            await pushAndSyncGas();
+            break;
+
+        case "pull":
+        case "clasp:pull":
+            ensureClaspConfigured();
+            runClaspArgs(["pull"]);
+            break;
+
+        case "status":
+            ensureClaspConfigured();
+            runClaspArgs(["show-file-status"]);
+            break;
+
+        case "open":
+            openGasEditor();
+            break;
+
+        case "deploy":
+            await deployGasWebApp(arg1);
+            break;
+
+        case "make:module": {
+            if (!arg1 || hasFlag("-h", "--h", "--help")) {
+                console.error("Usage: gas make:module Project [--api|-r|--resource]");
+                process.exit(arg1 ? 0 : 1);
+            }
+            const entity = normalizeEntityName(arg1);
+            const tablePascal = toPascalCase(pluralizeSnake(toSnakeCase(entity)));
+            const modeFlag = resolveControllerMode("--api");
+            createModel(entity);
+            createMigration(`Create${tablePascal}Table`);
+            createSeeder(entity);
+            createController(`${entity}Controller`, modeFlag);
+            break;
+        }
+
+        case "make:model": {
+            if (!arg1 || hasFlag("-h", "--h", "--help")) {
+                console.error("Usage: gas make:model Project [-m|--migration] [-c|--controller] [-s|--seeder] [-r|--resource] [-a|--all] [--api]");
+                process.exit(arg1 ? 0 : 1);
+            }
+            const entity = normalizeEntityName(arg1);
+            const tablePascal = toPascalCase(pluralizeSnake(toSnakeCase(entity)));
+            const createAll = hasFlag("-a", "--all");
+            const wantsResource = hasFlag("-r", "--resource");
+            const wantsApi = hasFlag("--api");
+            const wantsPlain = hasFlag("--plain", "--web");
+            const modeFlag = wantsResource
+                ? "--resource"
+                : wantsPlain
+                    ? "--plain"
+                    : "--api";
+
+            createModel(entity);
+
+            if (createAll || hasFlag("-m", "--migration")) {
+                createMigration(`Create${tablePascal}Table`);
+            }
+            if (createAll || hasFlag("-s", "--seeder")) {
+                createSeeder(entity);
+            }
+            if (createAll || wantsResource || wantsApi || hasFlag("-c", "--controller")) {
+                createController(`${entity}Controller`, modeFlag);
+            }
+            break;
+        }
+
+        case "make:migration":
+            if (!arg1 || hasFlag("-h", "--h", "--help")) {
+                console.error("Usage: gas make:migration CreateProjectsTable");
+                process.exit(arg1 ? 0 : 1);
+            }
+            createMigration(arg1);
+            break;
+
+        case "make:controller": {
+            if (!arg1 || hasFlag("-h", "--h", "--help")) {
+                console.error("Usage: gas make:controller HomeController [--api|-r|--resource]");
+                process.exit(arg1 ? 0 : 1);
+            }
+            const modeFlag = resolveControllerMode("--plain");
+            createController(arg1, modeFlag);
+            break;
+        }
+
+        case "make:seeder":
+            if (!arg1 || hasFlag("-h", "--h", "--help")) {
+                console.error("Usage: gas make:seeder ProjectSeeder");
+                process.exit(arg1 ? 0 : 1);
+            }
+            createSeeder(arg1);
+            break;
+
+        case "make:view":
+            if (!arg1 || hasFlag("-h", "--h", "--help")) {
+                console.error("Usage: gas make:view home  (or users/create)");
+                process.exit(arg1 ? 0 : 1);
+            }
+            createView(arg1);
+            break;
+
+        case "view:compile":
+            compileViews();
+            break;
+
+        case "db:reindex": {
+            bootGasRuntime();
+            console.log(global.rebuildAllIndexes());
+            break;
+        }
+
+        case "migrate": {
+            bootGasRuntime();
+            console.log(global.migrate());
+            if (flags.includes("--seed")) {
+                const ok = printSeederSummary(global.dbSeed(), "Local Seeder");
+                if (!ok) process.exit(1);
+            }
+            break;
+        }
+
+        case "migrate:fresh": {
+            fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
+            fs.writeFileSync(DB_FILE, JSON.stringify({ sheets: {} }, null, 2));
+            bootGasRuntime();
+            console.log(global.migrateFresh());
+            if (flags.includes("--seed")) {
+                const ok = printSeederSummary(global.dbSeed(), "Local Seeder");
+                if (!ok) process.exit(1);
+            }
+            break;
+        }
+
+        case "migrate:rollback": {
+            bootGasRuntime();
+            console.log(global.migrateRollback());
+            break;
+        }
+
+        case "migrate:status": {
+            bootGasRuntime();
+            global.migrateStatus();
+            break;
+        }
+
+        case "migrate:remote":
+        case "migrate:remote:rollback":
+        case "migrate:remote:refresh": {
+            const cfg = readClaspConfig();
+            const ready = await setupRemoteCredentials(cfg, false);
+            if (!ready) process.exit(1);
+
+            const isRefresh = command === "migrate:remote:refresh";
+            const isRollback = !isRefresh && (command === "migrate:remote:rollback" || flags.includes("--rollback"));
+            const shouldSeed = flags.includes("--seed");
+
+            if (isRollback || isRefresh) {
+                console.log("☁️  Rolling back last migration batch on Google Apps Script...");
+                const rbRes = tryClaspRun("migrateRollback", null, true);
+                if (rbRes && rbRes.__gasException) {
+                    process.exit(1);
+                }
+                if (!rbRes) {
+                    console.error("❌ No valid response received from Google Apps Script. Ensure the latest code is pushed ('gas push -f') and an API Executable deployment is active.");
+                    process.exit(1);
+                }
+                printRemoteRollback(rbRes);
+                if (isRollback) break;
+            }
+
+            console.log(
+                shouldSeed
+                    ? "☁️  Running remote migration and seeder on Google Apps Script..."
+                    : "☁️  Running remote migration on Google Apps Script..."
+            );
+
+            const appEnv = filterAppEnv(loadLocalEnv(path.join(ROOT_DIR, ".env")));
+            const res = tryClaspRun(
+                "setupWorkspace",
+                {
+                    env: appEnv,
+                    envMode: "keep",
+                    sheetMode: "keep",
+                    migrate: true,
+                    seed: shouldSeed,
+                    webAppUrl: resolveBaseUrl(appEnv, cfg.webAppUrl || "")
+                },
+                true
+            );
+
+            if (res && res.__gasException) {
+                process.exit(1);
+            }
+
+            if (!res || typeof res !== "object") {
+                console.error("❌ No valid response received from Google Apps Script. Ensure the latest code is pushed ('gas push -f') and an API Executable deployment is active.");
+                process.exit(1);
+            }
+
+            if (!res.status) {
+                console.error(`❌ Remote migration failed: ${res.message || JSON.stringify(res)}`);
+                process.exit(1);
+            }
+
+            printRemoteMigration(res.migration);
+
+            if (shouldSeed) {
+                printSeederSummary(res.seeder, "Remote Seeder");
+            }
+
+            if (res.SHEET_ID) {
+                console.log(`📄 Target Sheet  : ${res.SHEET_URL || res.SHEET_ID}`);
+            }
+            break;
+        }
+
+        case "db:seed":
+        case "db:seed:remote": {
+            const isRemote = command === "db:seed:remote" || flags.includes("--remote");
+            const seederClass = arg1 || getFlagValue("--class") || null;
+
+            if (!isRemote) {
+                bootGasRuntime();
+                const localRes = seederClass ? global.dbSeed(seederClass) : global.dbSeed();
+                const ok = printSeederSummary(localRes, "Local Seeder");
+                if (!ok) process.exit(1);
+                break;
+            }
+
+            const cfg = readClaspConfig();
+            const ready = await setupRemoteCredentials(cfg, false);
+            if (!ready) process.exit(1);
+
+            console.log(
+                seederClass
+                    ? `☁️  Running remote seeder (${seederClass}) on Google Apps Script...`
+                    : "☁️  Running remote seeder on Google Apps Script..."
+            );
+
+            const seedRes = tryClaspRun("dbSeed", seederClass, true);
+
+            if (seedRes && seedRes.__gasException) {
+                process.exit(1);
+            }
+
+            if (!seedRes) {
+                console.error("❌ No valid response received from Google Apps Script. Ensure the latest code is pushed ('gas push -f') and an API Executable deployment is active.");
+                process.exit(1);
+            }
+
+            const ok = printSeederSummary(seedRes, "Remote Seeder");
+            if (!ok) process.exit(1);
+            break;
+        }
+
+        case "framework:update":
+            updateFrameworkFromRemote();
+            break;
+
+        case "route:list":
+            listRoutes();
+            break;
+
+        default:
+            console.error(`❌ Unknown command: ${command}`);
+            printHelp();
+            process.exit(1);
+    }
+})();
