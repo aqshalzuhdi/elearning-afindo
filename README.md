@@ -98,16 +98,21 @@ Menggunakan `CourseDetailCubit` lokal per halaman dan terintegrasi dengan `youtu
 lib/
 ├── cubit/
 │   ├── auth_cubit.dart
-│   └── course_cubit.dart
-├── cubits/
-│   └── course_detail/
-│       ├── course_detail_cubit.dart
-│       └── course_detail_state.dart
+|   ├── auth_state.dart
+│   ├── course_cubit.dart
+|   ├── course_state.dart
+|   ├── profile_cubit.dart
+|   ├── profile_state.dart
+│   ├── course_detail_cubit.dart
+│   └── course_detail_state.dart
 ├── models/
+|   ├── api_return_value_model.dart
 │   ├── course_lesson_model.dart
 │   ├── course_model.dart
 │   ├── course_module_model.dart
+|   ├── model.dart
 │   ├── student_lesson_progress_model.dart
+|   ├── student_profile_summary_model.dart
 │   └── user_model.dart
 ├── network/
 │   ├── api_client.dart
@@ -121,19 +126,23 @@ lib/
 │   ├── profile_service.dart
 │   └── service.dart
 ├── shared/
-│   ├── app_colors.dart
 │   ├── app_config.dart
 │   ├── app_theme.dart
 │   ├── session_storage.dart
 │   └── shared.dart
 ├── ui/
-│   └── pages/
-│       ├── auth_gate_page.dart
-│       ├── course_detail_page.dart
-│       ├── course_page.dart
-│       ├── login_page.dart
-│       ├── page.dart
-│       └── profile_page.dart
+│   ├── pages/
+│   |   ├── auth_gate_page.dart
+│   |   ├── course_detail_page.dart
+│   |   ├── course_page.dart
+│   |   ├── login_page.dart
+│   |   ├── page.dart
+│   |   └── profile_page.dart
+|   └── widgets/
+|       ├── alert_banner_widget.dart
+|       ├── button_widget.dart
+|       ├── card_widget.dart
+│       └── widget.dart
 └── main.dart
 ```
 
