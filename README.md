@@ -79,9 +79,10 @@ Platform ini menghubungkan panel administrator berbasis web dan aplikasi mobile 
 
 ## Struktur Entitas Data (Google Sheets)
 
-| Entitas | Kolom Utama | Fungsi |
-| :--- | :--- | :--- |
-| **`users`** | `id`, `name`, `username`, `email`, `role`, `password` | Autentikasi akun `admin` (Backoffice) dan `student` (Mobile App). |
-| **`courses`** | `id`, `title`, `slug`, `category`, `instructor`, `level`, `thumbnail_url`, `description`, `is_published`, `display_order` | Katalog kelas utama beserta status publikasi (`1` = Published, `0` = Draft). |
-| **`course_modules`** | `id`, `course_id`, `title`, `description`, `display_order` | Pengelompokan bab/modul pembelajaran di dalam setiap *course*. |
-| **`course_lessons`** | `id`, `course_id`, `course_module_id`, `title`, `youtube_url`, `youtube_video_id`, `duration_seconds`, `summary`, `display_order` | Materi video YouTube tervalidasi beserta durasi pemutaran. |
+| Tabel / Sheet | Kolom Utama | Keterangan |
+| --- | --- | --- |
+| `users` | `id, name, username, email, role, password` | `role`: `admin` (Backoffice) atau `student` (Mobile App) |
+| `courses` | `id, title, slug, category, instructor, level, thumbnail_url, description, is_published, display_order` | `is_published`: `1` (Published) atau `0` (Draft) |
+| `course_modules` | `id, course_id, title, description, display_order` | Relasi many-to-one ke `courses` |
+| `course_lessons` | `id, course_id, course_module_id, title, youtube_url, youtube_video_id, duration_seconds, summary, is_free_preview, display_order` | Relasi many-to-one ke `courses` dan `course_modules` |
+| `student_lesson_progresses` | `id, user_id, course_id, course_lesson_id, last_position_seconds, watched_seconds, is_completed, completed_at, created_at, updated_at, deleted_at` | Relasi many-to-one ke `users`, `courses`, dan `course_lessons` (`last_position_seconds` & `watched_seconds` default `0`, `is_completed` default `false`, `completed_at` nullable, mendukung timestamps & soft deletes) |
